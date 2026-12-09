@@ -38,6 +38,8 @@ data class Page(
     val filter: Filter = Filter.COLOR,
     val rev: Int = 0,
     val paper: Paper = Paper.A4,
+    /** Straighten curved/bent paper edges (not lying flat). */
+    val flatten: Boolean = true,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -46,6 +48,7 @@ data class Page(
         put("filter", filter.name)
         put("rev", rev)
         put("paper", paper.name)
+        put("flatten", flatten)
     }
 
     companion object {
@@ -58,6 +61,7 @@ data class Page(
                 filter = Filter.parse(o.optString("filter")),
                 rev = o.optInt("rev", 0),
                 paper = Paper.parse(o.optString("paper")),
+                flatten = o.optBoolean("flatten", true),
             )
         }
     }

@@ -299,7 +299,7 @@ object Scanner {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
-        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper == Paper.A4) else limit(src, MAX_OUTPUT_SIDE)
+        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper == Paper.A4, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
         if (crop) m = trimEdges(m)
         m = rotate(m, page.rotation)
         val out = when (page.filter) {
@@ -327,7 +327,7 @@ object Scanner {
 
     const val A4_RATIO = 1.41421356
 
-    private fun warp(src: Mat, c: List<Float>, maxSide: Double, a4: Boolean): Mat {
+    private fun warp(src: Mat, c: List<Float>, maxSide: Double, a4: Boolean, flatten: Boolean): Mat {
         val w = (src.cols() - 1).toDouble()
         val h = (src.rows() - 1).toDouble()
         val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
@@ -344,10 +344,224 @@ object Scanner {
         val srcM = MatOfPoint2f(p[0], p[1], p[2], p[3])
         val dstM = MatOfPoint2f(Point(0.0, 0.0), Point(dw - 1, 0.0), Point(dw - 1, dh - 1), Point(0.0, dh - 1))
         val t = Imgproc.getPerspectiveTransform(srcM, dstM)
+        srcM.release(); dstM.release()
         val out = Mat()
-        Imgproc.warpPerspective(src, out, t, Size(dw, dh), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-        srcM.release(); dstM.release(); t.release(); src.release()
+        val flat = if (flatten) try {
+            flattenMaps(src, p, t, dw.toInt(), dh.toInt())
+        } catch (e: Throwable) {
+            Log.e(TAG, "flatten failed", e); null
+        } else null
+        if (flat != null) {
+            Imgproc.remap(src, out, flat.first, flat.second, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+            flat.first.release(); flat.second.release()
+        } else {
+            Imgproc.warpPerspective(src, out, t, Size(dw, dh), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+        }
+        t.release(); src.release()
         return out
+    }
+
+    /**
+     * Follows the real paper edge along each side (it may be curved when the sheet is bent,
+     * curled or not lying flat). Returns points on the edge in source coordinates, or null
+     * for a side that is straight or could not be traced.
+     */
+    private fun traceSides(src: Mat, p: List<Point>): List<List<Point>?> {
+        val s = min(1.0, 1600.0 / max(src.cols(), src.rows()))
+        val g = Mat()
+        Imgproc.cvtColor(src, g, Imgproc.COLOR_BGR2GRAY)
+        if (s < 1.0) Imgproc.resize(g, g, Size(), s, s, Imgproc.INTER_AREA)
+        val e = Mat()
+        Imgproc.GaussianBlur(g, e, Size(5.0, 5.0), 0.0)
+        Imgproc.Canny(e, e, 30.0, 90.0)
+        val w = g.cols()
+        val h = g.rows()
+        val ga = ByteArray(w * h).also { g.get(0, 0, it) }
+        val ea = ByteArray(w * h).also { e.get(0, 0, it) }
+        g.release(); e.release()
+
+        fun gv(x: Double, y: Double): Int {
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            if (xi < 0 || yi < 0 || xi >= w || yi >= h) return -1
+            return ga[yi * w + xi].toInt() and 0xFF
+        }
+
+        fun ev(x: Double, y: Double): Boolean {
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            return xi in 0 until w && yi in 0 until h && ea[yi * w + xi].toInt() != 0
+        }
+
+        val q = p.map { Point(it.x * s, it.y * s) }
+        val cx = q.sumOf { it.x } / 4
+        val cy = q.sumOf { it.y } / 4
+        return List(4) { i ->
+            val a = q[i]
+            val b = q[(i + 1) % 4]
+            val len = dist(a, b)
+            if (len < 40) return@List null
+            val dx = (b.x - a.x) / len
+            val dy = (b.y - a.y) / len
+            var nx = -dy
+            var ny = dx
+            if ((cx - (a.x + b.x) / 2) * nx + (cy - (a.y + b.y) / 2) * ny < 0) {
+                nx = -nx; ny = -ny
+            }
+            val r = max(8.0, min(max(w, h) * 0.06, 0.2 * len)).toInt()
+            val n = 30
+            val samplesT = ArrayList<Double>()
+            val samplesC = ArrayList<DoubleArray>()
+            for (k in 0 until n) {
+                val tt = (k + 1).toDouble() / (n + 1)
+                val px = a.x + (b.x - a.x) * tt
+                val py = a.y + (b.y - a.y) * tt
+                val cands = ArrayList<Double>()
+                var run = Int.MIN_VALUE
+                for (di in -r..r + 1) {
+                    val edge = di <= r && ev(px + nx * di, py + ny * di)
+                    if (edge && run == Int.MIN_VALUE) run = di
+                    if (!edge && run != Int.MIN_VALUE) {
+                        val mid = (run + di - 1) / 2.0
+                        run = Int.MIN_VALUE
+                        // Paper is brighter on the inside of its edge.
+                        val iv = gv(px + nx * (mid + 5), py + ny * (mid + 5))
+                        val ov = gv(px + nx * (mid - 5), py + ny * (mid - 5))
+                        if (iv >= 0 && ov >= 0 && iv < ov + 6) continue
+                        cands += mid
+                    }
+                }
+                if (cands.isNotEmpty()) {
+                    samplesT += tt; samplesC += cands.toDoubleArray()
+                }
+            }
+            if (samplesT.size < n * 0.4) return@List null
+
+            // Dynamic programming: the smoothest chain of edge candidates from corner to corner.
+            var prevD = doubleArrayOf(0.0)
+            var prevCost = doubleArrayOf(0.0)
+            val backs = ArrayList<IntArray>()
+            val layers = ArrayList<DoubleArray>()
+            for (cands in samplesC) {
+                val cost = DoubleArray(cands.size)
+                val back = IntArray(cands.size)
+                for (j in cands.indices) {
+                    var best = Double.MAX_VALUE
+                    for (pj in prevD.indices) {
+                        val v = prevCost[pj] + abs(cands[j] - prevD[pj])
+                        if (v < best) {
+                            best = v; back[j] = pj
+                        }
+                    }
+                    cost[j] = best + 0.03 * abs(cands[j])
+                }
+                layers += cands; backs += back
+                prevD = cands; prevCost = cost
+            }
+            var j = prevD.indices.minBy { prevCost[it] + abs(prevD[it]) }
+            val ds = DoubleArray(layers.size)
+            for (li in layers.indices.reversed()) {
+                ds[li] = layers[li][j]
+                j = backs[li][j]
+            }
+            val sm = DoubleArray(ds.size) { k ->
+                val lo = max(0, k - 1)
+                val hi = min(ds.size - 1, k + 1)
+                ds.slice(lo..hi).sorted()[(hi - lo) / 2]
+            }
+            if (sm.maxOf { abs(it) } < 1.0) return@List null
+            List(sm.size) { k ->
+                val tt = samplesT[k]
+                Point((a.x + (b.x - a.x) * tt + nx * sm[k]) / s, (a.y + (b.y - a.y) * tt + ny * sm[k]) / s)
+            }
+        }
+    }
+
+    /** Piecewise-linear deviation of a traced edge from its straight side, as a function of position. */
+    private class Deviation(pos: DoubleArray, dev: DoubleArray) {
+        private val order = pos.indices.sortedBy { pos[it] }
+        private val xs = DoubleArray(pos.size) { pos[order[it]] }
+        private val ys = DoubleArray(pos.size) { dev[order[it]] }
+        fun at(x: Double): Double {
+            if (x <= xs.first()) return ys.first()
+            if (x >= xs.last()) return ys.last()
+            var lo = 0
+            var hi = xs.size - 1
+            while (hi - lo > 1) {
+                val m = (lo + hi) / 2
+                if (xs[m] <= x) lo = m else hi = m
+            }
+            val span = xs[hi] - xs[lo]
+            return if (span <= 1e-9) ys[lo] else ys[lo] + (ys[hi] - ys[lo]) * (x - xs[lo]) / span
+        }
+    }
+
+    /**
+     * Builds remap tables that flatten a bent page: perspective is removed with the homography,
+     * and the remaining curvature of the 4 traced edges is straightened with a Coons patch.
+     */
+    private fun flattenMaps(src: Mat, p: List<Point>, t: Mat, dw: Int, dh: Int): Pair<Mat, Mat>? {
+        val sides = traceSides(src, p)
+        if (sides.all { it == null }) return null
+        val devs = arrayOfNulls<Deviation>(4)
+        var maxDev = 0.0
+        sides.forEachIndexed { i, pts ->
+            if (pts == null) return@forEachIndexed
+            val inM = MatOfPoint2f(*pts.toTypedArray())
+            val outM = MatOfPoint2f()
+            Core.perspectiveTransform(inM, outM, t)
+            val r = outM.toArray()
+            inM.release(); outM.release()
+            val end = if (i % 2 == 0) dw - 1.0 else dh - 1.0
+            val lim = 0.08 * (if (i % 2 == 0) dh else dw)
+            val pos = DoubleArray(r.size + 2)
+            val dev = DoubleArray(r.size + 2)
+            pos[r.size + 1] = end
+            r.forEachIndexed { k, pt ->
+                val (ps, dv) = when (i) {
+                    0 -> pt.x to pt.y
+                    1 -> pt.y to pt.x - (dw - 1)
+                    2 -> pt.x to pt.y - (dh - 1)
+                    else -> pt.y to pt.x
+                }
+                pos[k + 1] = ps
+                dev[k + 1] = dv.coerceIn(-lim, lim)
+                maxDev = max(maxDev, abs(dev[k + 1]))
+            }
+            devs[i] = Deviation(pos, dev)
+        }
+        if (maxDev < 2.0) return null
+
+        val gw = 48
+        val gh = max(2, (48.0 * dh / dw).roundToInt())
+        val grid = ArrayList<Point>(gw * gh)
+        for (gy in 0 until gh) {
+            val y = gy * (dh - 1.0) / (gh - 1)
+            val v = y / (dh - 1)
+            for (gx in 0 until gw) {
+                val x = gx * (dw - 1.0) / (gw - 1)
+                val u = x / (dw - 1)
+                val sx = x + (1 - u) * (devs[3]?.at(y) ?: 0.0) + u * (devs[1]?.at(y) ?: 0.0)
+                val sy = y + (1 - v) * (devs[0]?.at(x) ?: 0.0) + v * (devs[2]?.at(x) ?: 0.0)
+                grid += Point(sx, sy)
+            }
+        }
+        val inv = t.inv()
+        val gIn = MatOfPoint2f(*grid.toTypedArray())
+        val gOut = MatOfPoint2f()
+        Core.perspectiveTransform(gIn, gOut, inv)
+        val sp = gOut.toArray()
+        gIn.release(); gOut.release(); inv.release()
+        val mxs = Mat(gh, gw, CvType.CV_32F)
+        val mys = Mat(gh, gw, CvType.CV_32F)
+        mxs.put(0, 0, FloatArray(sp.size) { sp[it].x.toFloat() })
+        mys.put(0, 0, FloatArray(sp.size) { sp[it].y.toFloat() })
+        val mx = Mat()
+        val my = Mat()
+        Imgproc.resize(mxs, mx, Size(dw.toDouble(), dh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        Imgproc.resize(mys, my, Size(dw.toDouble(), dh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        mxs.release(); mys.release()
+        return mx to my
     }
 
     /**

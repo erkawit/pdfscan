@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Rotate90DegreesCcw
 import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -113,8 +114,11 @@ fun ViewerScreen(vm: MainViewModel, docId: String, startIndex: Int) {
                         TextButton(onClick = { vm.applyFilterAll(docId, current.filter) }) { Text("ใช้กับทุกหน้า") }
                     }
                     Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         ToolButton("ครอป", { Icon(Icons.Filled.Crop, null) }) {
                             vm.push(Screen.Crop(docId, current.id))
@@ -123,6 +127,9 @@ fun ViewerScreen(vm: MainViewModel, docId: String, startIndex: Int) {
                             val np = if (current.paper == Paper.A4) Paper.FREE else Paper.A4
                             vm.choosePaper(np)
                             vm.updatePage(docId, current.id) { it.copy(paper = np) }
+                        }
+                        ToolButton(if (current.flatten) "ดัดเรียบ: เปิด" else "ดัดเรียบ: ปิด", { Icon(Icons.Filled.Straighten, null) }) {
+                            vm.updatePage(docId, current.id) { it.copy(flatten = !it.flatten) }
                         }
                         ToolButton("หมุนซ้าย", { Icon(Icons.Filled.Rotate90DegreesCcw, null) }) {
                             vm.updatePage(docId, current.id) { it.copy(rotation = (it.rotation + 270) % 360) }

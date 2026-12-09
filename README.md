@@ -15,7 +15,7 @@
 - บันทึกไปที่ `Download/PDFScan/` (บันทึกซ้ำจะเขียนทับไฟล์เดิม) หรือแชร์ PDF ได้ทันที
 
 ## ดาวน์โหลด APK
-ทุกครั้งที่ push ขึ้น `main` GitHub Actions จะ build ให้ และอัปโหลดไว้ที่ Releases → **latest** → `PDFScan.apk`
+ทุกครั้งที่ push ขึ้น `main` GitHub Actions จะ build ให้ และอัปโหลดไว้ที่ Releases → **latest** → `PDFScan.apk` (หรือ `PDFScan-32bit.apk` สำหรับเครื่องรุ่นเก่า)
 (ติดตั้งทับเวอร์ชันเก่าได้ เพราะใช้คีย์เซ็นชุดเดียวกัน `app/sideload.keystore` สำหรับใช้ส่วนตัว)
 
 ## Build เอง

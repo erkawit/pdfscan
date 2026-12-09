@@ -29,19 +29,20 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk out/PDFScan.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk out/PDFScan.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk out/PDFScan-32bit.apk
           ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
           name: PDFScan-apk
-          path: out/PDFScan.apk
+          path: out/*.apk
 
       - name: Publish to "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest out/PDFScan.apk \
+          gh release create latest out/PDFScan.apk out/PDFScan-32bit.apk \
             --title "PDF Scan (build ${{ github.run_number }})" \
-            --notes "APK ล่าสุดจาก commit ${{ github.sha }} — ดาวน์โหลด PDFScan.apk แล้วติดตั้งบนมือถือ Android 8.0 ขึ้นไป"
+            --notes "APK ล่าสุดจาก commit ${{ github.sha }} — ดาวน์โหลด PDFScan.apk (มือถือทั่วไป 64-bit) หรือ PDFScan-32bit.apk (เครื่องรุ่นเก่า) แล้วติดตั้งบน Android 8.0 ขึ้นไป"

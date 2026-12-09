@@ -1,0 +1,83 @@
+package app.pdfscan.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class Filter(val label: String) {
+    ORIGINAL("ต้นฉบับ"),
+    COLOR("สี"),
+    GRAY("เทา"),
+    BW("ขาวดำ");
+
+    companion object {
+        fun parse(s: String?): Filter = entries.firstOrNull { it.name == s } ?: COLOR
+    }
+}
+
+/**
+ * One page. The original photo is never modified; every edit (crop corners, rotation, filter)
+ * is stored here and the output image is re-rendered from the original, so edits are lossless.
+ *
+ * corners: 8 normalized floats (x,y for top-left, top-right, bottom-right, bottom-left),
+ * or null for the whole image.
+ */
+data class Page(
+    val id: String,
+    val corners: List<Float>?,
+    val rotation: Int = 0,
+    val filter: Filter = Filter.COLOR,
+    val rev: Int = 0,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        corners?.let { c -> put("corners", JSONArray().apply { c.forEach { put(it.toDouble()) } }) }
+        put("rotation", rotation)
+        put("filter", filter.name)
+        put("rev", rev)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): Page {
+            val c = o.optJSONArray("corners")?.let { a -> List(a.length()) { a.getDouble(it).toFloat() } }
+            return Page(
+                id = o.getString("id"),
+                corners = c?.takeIf { it.size == 8 },
+                rotation = o.optInt("rotation", 0),
+                filter = Filter.parse(o.optString("filter")),
+                rev = o.optInt("rev", 0),
+            )
+        }
+    }
+}
+
+data class Doc(
+    val id: String,
+    val title: String,
+    val created: Long,
+    val updated: Long,
+    val pages: List<Page>,
+    val exportUri: String? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("title", title)
+        put("created", created)
+        put("updated", updated)
+        put("pages", JSONArray().apply { pages.forEach { put(it.toJson()) } })
+        exportUri?.let { put("exportUri", it) }
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): Doc {
+            val arr = o.optJSONArray("pages") ?: JSONArray()
+            return Doc(
+                id = o.getString("id"),
+                title = o.optString("title", "เอกสาร"),
+                created = o.optLong("created"),
+                updated = o.optLong("updated"),
+                pages = List(arr.length()) { Page.fromJson(arr.getJSONObject(it)) },
+                exportUri = o.optString("exportUri").takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+}

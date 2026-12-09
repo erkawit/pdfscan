@@ -1,0 +1,105 @@
+package app.pdfscan.ui
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.pdfscan.App
+import app.pdfscan.data.Filter
+import app.pdfscan.data.Page
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import java.io.File
+
+sealed interface Screen {
+    data object Home : Screen
+    data class Camera(val docId: String?) : Screen
+    data class Editor(val docId: String) : Screen
+    data class Viewer(val docId: String, val index: Int) : Screen
+    data class Crop(val docId: String, val pageId: String) : Screen
+}
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    val store = (app as App).store
+    private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    val stack = mutableStateListOf<Screen>(Screen.Home)
+    val toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val shareFile = MutableSharedFlow<File>(extraBufferCapacity = 1)
+
+    /** Message shown in a blocking progress overlay, or null. */
+    var working by mutableStateOf<String?>(null)
+        private set
+
+    var defaultFilter by mutableStateOf(Filter.parse(prefs.getString("filter", Filter.COLOR.name)))
+        private set
+    var autoCapture by mutableStateOf(prefs.getBoolean("auto", true))
+        private set
+
+    fun setDefaultFilter(f: Filter) {
+        defaultFilter = f; prefs.edit().putString("filter", f.name).apply()
+    }
+
+    fun setAuto(v: Boolean) {
+        autoCapture = v; prefs.edit().putBoolean("auto", v).apply()
+    }
+
+    fun push(s: Screen) {
+        stack.add(s)
+    }
+
+    fun pop() {
+        if (stack.size > 1) stack.removeAt(stack.lastIndex)
+    }
+
+    fun replaceTop(s: Screen) {
+        stack[stack.lastIndex] = s
+    }
+
+    fun toast(msg: String) {
+        toasts.tryEmit(msg)
+    }
+
+    private fun act(progress: String? = null, block: suspend () -> Unit) = viewModelScope.launch {
+        if (progress != null) working = progress
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            toast("เกิดข้อผิดพลาด: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            if (progress != null) working = null
+        }
+    }
+
+    fun openPdf(uri: Uri) = act("กำลังเปิด PDF…") {
+        val id = store.importPdf(uri)
+        while (stack.size > 1) stack.removeAt(stack.lastIndex)
+        push(Screen.Editor(id))
+    }
+
+    fun share(docId: String) = act("กำลังสร้าง PDF…") { shareFile.emit(store.buildPdf(docId)) }
+
+    fun saveToDevice(docId: String) = act("กำลังบันทึก PDF…") {
+        val path = store.saveToDevice(docId)
+        toast("บันทึกแล้ว: $path")
+    }
+
+    fun importImages(docId: String, uris: List<Uri>) = act { store.importImages(docId, uris, defaultFilter) }
+    fun updatePage(docId: String, pageId: String, t: (Page) -> Page) = act { store.updatePage(docId, pageId, t) }
+    fun applyFilterAll(docId: String, f: Filter) = act {
+        setDefaultFilter(f); store.applyFilterAll(docId, f)
+    }
+
+    fun deletePage(docId: String, pageId: String) = act { store.deletePage(docId, pageId) }
+    fun reorder(docId: String, ids: List<String>) = act { store.reorder(docId, ids) }
+    fun rename(docId: String, title: String) = act { store.rename(docId, title) }
+    fun deleteDoc(docId: String) = act { store.deleteDoc(docId) }
+}

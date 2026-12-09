@@ -143,7 +143,7 @@ object Scanner {
         val w = g.cols()
         val h = g.rows()
         g.release()
-        val pts = List(4) { Point(q[2 * it] * (w - 1), q[2 * it + 1] * (h - 1)) }
+        val pts = List(4) { Point(q[2 * it].toDouble() * (w - 1), q[2 * it + 1].toDouble() * (h - 1)) }
         val band = max(6.0, max(w, h) * 0.012)
         val lines = arrayOfNulls<DoubleArray>(4)
         val mask = Mat.zeros(h, w, CvType.CV_8UC1)

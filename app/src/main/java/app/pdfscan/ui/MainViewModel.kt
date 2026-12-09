@@ -42,7 +42,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var autoCapture by mutableStateOf(prefs.getBoolean("auto", true))
         private set
 
-    fun setDefaultFilter(f: Filter) {
+    fun chooseFilter(f: Filter) {
         defaultFilter = f; prefs.edit().putString("filter", f.name).apply()
     }
 
@@ -95,7 +95,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun importImages(docId: String, uris: List<Uri>) = act { store.importImages(docId, uris, defaultFilter) }
     fun updatePage(docId: String, pageId: String, t: (Page) -> Page) = act { store.updatePage(docId, pageId, t) }
     fun applyFilterAll(docId: String, f: Filter) = act {
-        setDefaultFilter(f); store.applyFilterAll(docId, f)
+        chooseFilter(f); store.applyFilterAll(docId, f)
     }
 
     fun deletePage(docId: String, pageId: String) = act { store.deletePage(docId, pageId) }

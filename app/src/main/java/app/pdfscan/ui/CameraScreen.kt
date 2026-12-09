@@ -397,7 +397,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                 )
                 DropdownMenu(expanded = filterMenu, onDismissRequest = { filterMenu = false }) {
                     Filter.entries.forEach { f ->
-                        DropdownMenuItem(text = { Text(f.label) }, onClick = { vm.setDefaultFilter(f); filterMenu = false })
+                        DropdownMenuItem(text = { Text(f.label) }, onClick = { vm.chooseFilter(f); filterMenu = false })
                     }
                 }
             }

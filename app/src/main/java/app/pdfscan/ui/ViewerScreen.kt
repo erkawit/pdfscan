@@ -102,7 +102,7 @@ fun ViewerScreen(vm: MainViewModel, docId: String, startIndex: Int) {
                             FilterChip(
                                 selected = current.filter == f,
                                 onClick = {
-                                    vm.setDefaultFilter(f)
+                                    vm.chooseFilter(f)
                                     vm.updatePage(docId, current.id) { it.copy(filter = f) }
                                 },
                                 label = { Text(f.label) }

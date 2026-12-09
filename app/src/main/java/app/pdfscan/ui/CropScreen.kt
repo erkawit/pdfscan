@@ -138,7 +138,7 @@ fun CropScreen(vm: MainViewModel, docId: String, pageId: String) {
 }
 
 @Composable
-private fun CropEditor(bmp: ImageBitmap, corners: List<Offset>, onChange: (List<Offset>) -> Unit) {
+internal fun CropEditor(bmp: ImageBitmap, corners: List<Offset>, onChange: (List<Offset>) -> Unit) {
     val cur by rememberUpdatedState(corners)
     var active by remember { mutableIntStateOf(-1) } // 0..3 corners, 4..7 edges
     val primary = MaterialTheme.colorScheme.primary

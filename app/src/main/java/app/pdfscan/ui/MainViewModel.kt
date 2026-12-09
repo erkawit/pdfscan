@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import app.pdfscan.App
 import app.pdfscan.data.Filter
 import app.pdfscan.data.Page
+import app.pdfscan.data.Paper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -39,15 +40,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var defaultFilter by mutableStateOf(Filter.parse(prefs.getString("filter", Filter.COLOR.name)))
         private set
-    var autoCapture by mutableStateOf(prefs.getBoolean("auto", true))
+    var defaultPaper by mutableStateOf(Paper.parse(prefs.getString("paper", Paper.A4.name)))
         private set
 
     fun chooseFilter(f: Filter) {
         defaultFilter = f; prefs.edit().putString("filter", f.name).apply()
     }
 
-    fun setAuto(v: Boolean) {
-        autoCapture = v; prefs.edit().putBoolean("auto", v).apply()
+    fun choosePaper(p: Paper) {
+        defaultPaper = p; prefs.edit().putString("paper", p.name).apply()
     }
 
     fun push(s: Screen) {

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Rotate90DegreesCcw
 import androidx.compose.material.icons.filled.Rotate90DegreesCw
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +54,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import app.pdfscan.data.Filter
 import app.pdfscan.data.Page
+import app.pdfscan.data.Paper
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -116,6 +118,11 @@ fun ViewerScreen(vm: MainViewModel, docId: String, startIndex: Int) {
                     ) {
                         ToolButton("ครอป", { Icon(Icons.Filled.Crop, null) }) {
                             vm.push(Screen.Crop(docId, current.id))
+                        }
+                        ToolButton("กระดาษ " + current.paper.label, { Icon(Icons.Filled.AspectRatio, null) }) {
+                            val np = if (current.paper == Paper.A4) Paper.FREE else Paper.A4
+                            vm.choosePaper(np)
+                            vm.updatePage(docId, current.id) { it.copy(paper = np) }
                         }
                         ToolButton("หมุนซ้าย", { Icon(Icons.Filled.Rotate90DegreesCcw, null) }) {
                             vm.updatePage(docId, current.id) { it.copy(rotation = (it.rotation + 270) % 360) }

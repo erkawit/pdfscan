@@ -5,6 +5,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Minimal PDF writer that embeds page JPEGs directly (DCTDecode), so files stay small
@@ -87,7 +90,10 @@ object PdfWriter {
                 val pageId = 4 + 3 * i
                 val contentId = pageId + 1
                 val imageId = pageId + 2
-                val (pw, ph) = if (info.width <= info.height) {
+                val ratio = max(info.width, info.height).toDouble() / min(info.width, info.height)
+                val (pw, ph) = if (abs(ratio - 1.41421356) < 0.03) {
+                    if (info.width <= info.height) SHORT_SIDE_PT to 841.89 else 841.89 to SHORT_SIDE_PT
+                } else if (info.width <= info.height) {
                     SHORT_SIDE_PT to SHORT_SIDE_PT * info.height / info.width
                 } else {
                     SHORT_SIDE_PT * info.width / info.height to SHORT_SIDE_PT

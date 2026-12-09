@@ -109,11 +109,14 @@ class DocStore(private val ctx: Context) {
     // ------------------------------------------------------------------ pages
 
     /** Queue a captured/imported image; it is processed in the background in order. */
-    fun enqueuePage(docId: String, file: File, filter: Filter, detect: Boolean) {
+    fun enqueuePage(
+        docId: String, file: File, filter: Filter, detect: Boolean,
+        corners: List<Float>? = null, paper: Paper = Paper.A4,
+    ) {
         pending.update { it + 1 }
         scope.launch(proc) {
             try {
-                addPage(docId, file, filter, detect)
+                addPage(docId, file, filter, detect, corners, paper)
             } catch (t: Throwable) {
                 Log.e("DocStore", "addPage failed", t)
             } finally {
@@ -122,7 +125,10 @@ class DocStore(private val ctx: Context) {
         }
     }
 
-    private suspend fun addPage(docId: String, src: File, filter: Filter, detect: Boolean): Page =
+    private suspend fun addPage(
+        docId: String, src: File, filter: Filter, detect: Boolean,
+        preset: List<Float>? = null, paper: Paper = Paper.A4,
+    ): Page =
         withContext(proc) {
             ensureDoc(docId)
             val id = newId()
@@ -131,8 +137,8 @@ class DocStore(private val ctx: Context) {
                 src.copyTo(o, overwrite = true); src.delete()
             }
             Scanner.normalizeOriginal(o.path)
-            val corners = if (detect) Scanner.detectFile(o.path) else null
-            val page = Page(id, corners, 0, filter, 0)
+            val corners = preset ?: if (detect) Scanner.detectFile(o.path) else null
+            val page = Page(id, corners, 0, filter, 0, paper)
             Scanner.render(o.path, page, processed(docId, page).path)
             mutate(docId) { it.copy(pages = it.pages + page) }
             page
@@ -224,7 +230,7 @@ class DocStore(private val ctx: Context) {
                     val f = File(ctx.cacheDir, "imp_${System.nanoTime()}.jpg")
                     f.outputStream().use { bm.compress(Bitmap.CompressFormat.JPEG, 93, it) }
                     bm.recycle()
-                    addPage(id, f, Filter.ORIGINAL, detect = false)
+                    addPage(id, f, Filter.ORIGINAL, detect = false, paper = Paper.FREE)
                 } finally {
                     pg.close()
                 }

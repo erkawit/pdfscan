@@ -14,6 +14,16 @@ enum class Filter(val label: String) {
     }
 }
 
+/** Output paper shape. A4 forces the cropped page to exactly 1 : 1.414. */
+enum class Paper(val label: String) {
+    A4("A4"),
+    FREE("ตามจริง");
+
+    companion object {
+        fun parse(s: String?): Paper = entries.firstOrNull { it.name == s } ?: FREE
+    }
+}
+
 /**
  * One page. The original photo is never modified; every edit (crop corners, rotation, filter)
  * is stored here and the output image is re-rendered from the original, so edits are lossless.
@@ -27,6 +37,7 @@ data class Page(
     val rotation: Int = 0,
     val filter: Filter = Filter.COLOR,
     val rev: Int = 0,
+    val paper: Paper = Paper.A4,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -34,6 +45,7 @@ data class Page(
         put("rotation", rotation)
         put("filter", filter.name)
         put("rev", rev)
+        put("paper", paper.name)
     }
 
     companion object {
@@ -45,6 +57,7 @@ data class Page(
                 rotation = o.optInt("rotation", 0),
                 filter = Filter.parse(o.optString("filter")),
                 rev = o.optInt("rev", 0),
+                paper = Paper.parse(o.optString("paper")),
             )
         }
     }

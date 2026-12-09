@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import app.pdfscan.data.Filter
 import app.pdfscan.data.Page
+import app.pdfscan.data.Paper
 import org.opencv.android.OpenCVLoader
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -115,14 +116,76 @@ object Scanner {
         }
     }
 
+    /** Detects the page in an image file and refines its edges at high resolution. */
     fun detectFile(path: String): List<Float>? {
         val g = Imgcodecs.imread(path, Imgcodecs.IMREAD_REDUCED_GRAYSCALE_2)
         if (g.empty()) return null
         return try {
-            detect(g)
+            detect(g)?.let { refine(g, it) }
+        } catch (t: Throwable) {
+            Log.e(TAG, "detect failed", t); null
         } finally {
             g.release()
         }
+    }
+
+    /**
+     * Sharpens a rough quad: for each side, fits a straight line to the paper's edge pixels
+     * near it at ~1600 px, then intersects neighbouring lines to get precise corners.
+     */
+    fun refine(gray: Mat, q: List<Float>): List<Float> {
+        val s = min(1.0, 1600.0 / max(gray.cols(), gray.rows()))
+        val g = Mat()
+        if (s < 1.0) Imgproc.resize(gray, g, Size(), s, s, Imgproc.INTER_AREA) else gray.copyTo(g)
+        val edges = Mat()
+        Imgproc.GaussianBlur(g, edges, Size(5.0, 5.0), 0.0)
+        Imgproc.Canny(edges, edges, 30.0, 90.0)
+        val w = g.cols()
+        val h = g.rows()
+        g.release()
+        val pts = List(4) { Point(q[2 * it] * (w - 1), q[2 * it + 1] * (h - 1)) }
+        val band = max(6.0, max(w, h) * 0.012)
+        val lines = arrayOfNulls<DoubleArray>(4)
+        val mask = Mat.zeros(h, w, CvType.CV_8UC1)
+        val sel = Mat()
+        val nz = Mat()
+        val nzf = Mat()
+        val line = Mat()
+        for (i in 0 until 4) {
+            val a = pts[i]
+            val b = pts[(i + 1) % 4]
+            val len = dist(a, b)
+            if (len < 20) continue
+            val a2 = Point(a.x + (b.x - a.x) * 0.08, a.y + (b.y - a.y) * 0.08)
+            val b2 = Point(a.x + (b.x - a.x) * 0.92, a.y + (b.y - a.y) * 0.92)
+            mask.setTo(Scalar(0.0))
+            Imgproc.line(mask, a2, b2, Scalar(255.0), (2 * band).roundToInt())
+            Core.bitwise_and(edges, mask, sel)
+            Core.findNonZero(sel, nz)
+            if (nz.rows() < len * 0.3) continue
+            nz.convertTo(nzf, CvType.CV_32F)
+            Imgproc.fitLine(nzf, line, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
+            lines[i] = doubleArrayOf(line.get(0, 0)[0], line.get(1, 0)[0], line.get(2, 0)[0], line.get(3, 0)[0])
+        }
+        mask.release(); sel.release(); nz.release(); nzf.release(); line.release(); edges.release()
+
+        val out = ArrayList<Float>(8)
+        for (i in 0 until 4) {
+            val l1 = lines[(i + 3) % 4] // side ending at corner i
+            val l2 = lines[i] // side starting at corner i
+            var p = pts[i]
+            if (l1 != null && l2 != null) {
+                val cross = l1[0] * l2[1] - l1[1] * l2[0]
+                if (abs(cross) > 1e-6) {
+                    val t = ((l2[2] - l1[2]) * l2[1] - (l2[3] - l1[3]) * l2[0]) / cross
+                    val c = Point(l1[2] + t * l1[0], l1[3] + t * l1[1])
+                    if (dist(c, p) < band * 3) p = c
+                }
+            }
+            out += (p.x / (w - 1)).toFloat().coerceIn(0f, 1f)
+            out += (p.y / (h - 1)).toFloat().coerceIn(0f, 1f)
+        }
+        return out
     }
 
     private fun findQuad(bin: Mat, imgArea: Double, hull: Boolean): Array<Point>? {
@@ -236,7 +299,7 @@ object Scanner {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
-        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE) else limit(src, MAX_OUTPUT_SIDE)
+        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper == Paper.A4) else limit(src, MAX_OUTPUT_SIDE)
         if (crop) m = trimEdges(m)
         m = rotate(m, page.rotation)
         val out = when (page.filter) {
@@ -262,12 +325,18 @@ object Scanner {
 
     private fun dist(a: Point, b: Point) = hypot(a.x - b.x, a.y - b.y)
 
-    private fun warp(src: Mat, c: List<Float>, maxSide: Double): Mat {
+    const val A4_RATIO = 1.41421356
+
+    private fun warp(src: Mat, c: List<Float>, maxSide: Double, a4: Boolean): Mat {
         val w = (src.cols() - 1).toDouble()
         val h = (src.rows() - 1).toDouble()
         val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
         var ow = max(dist(p[0], p[1]), dist(p[3], p[2]))
         var oh = max(dist(p[0], p[3]), dist(p[1], p[2]))
+        if (a4) {
+            // Paper is A4: keep the long side, set the short side to exactly long / sqrt(2).
+            if (oh >= ow) ow = oh / A4_RATIO else oh = ow / A4_RATIO
+        }
         val s = min(1.0, maxSide / max(ow, oh))
         ow *= s; oh *= s
         val dw = max(16.0, ow.roundToInt().toDouble())

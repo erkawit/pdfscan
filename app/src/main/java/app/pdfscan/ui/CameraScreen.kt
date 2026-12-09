@@ -64,7 +64,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,54 +83,22 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.pdfscan.data.Filter
 import app.pdfscan.imaging.Scanner
 import kotlinx.coroutines.delay
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import app.pdfscan.data.Paper
+import app.pdfscan.imaging.Images
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
-
-/** Decides when the detected page has been held still long enough to auto-capture. */
-private class StabilityTracker {
-    private var last: List<Offset>? = null
-    private var since = 0L
-    private var armed = true
-    private var lastShot: List<Offset>? = null
-
-    private fun diff(a: List<Offset>, b: List<Offset>) = a.indices.maxOf { (a[it] - b[it]).getDistance() }
-
-    fun reset() {
-        last = null; armed = true; lastShot = null
-    }
-
-    fun update(q: List<Offset>?, now: Long): Boolean {
-        if (q == null) {
-            last = null; armed = true; return false
-        }
-        val l = last
-        if (l == null || diff(l, q) > 0.02f) since = now
-        last = q
-        if (!armed) {
-            val ls = lastShot
-            if (ls == null || diff(ls, q) > 0.12f) {
-                armed = true; since = now
-            }
-            return false
-        }
-        if (now - since > 1200 && area(q) > 0.15f) {
-            armed = false; lastShot = q; return true
-        }
-        return false
-    }
-
-    private fun area(q: List<Offset>): Float {
-        var s = 0f
-        for (i in q.indices) {
-            val a = q[i]
-            val b = q[(i + 1) % q.size]
-            s += a.x * b.y - b.x * a.y
-        }
-        return abs(s) / 2f
-    }
-}
 
 private fun rotateNorm(q: List<Float>, rot: Int): List<Offset> = List(4) { i ->
     val x = q[2 * i]
@@ -175,7 +142,9 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
     var capturing by remember { mutableStateOf(false) }
     var flash by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
-    val tracker = remember { StabilityTracker() }
+    var review by remember { mutableStateOf<Review?>(null) }
+    var preparing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val lastRun = remember { longArrayOf(0L) }
     val scratch = remember { arrayOf(ByteArray(0)) }
 
@@ -196,7 +165,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
     }
 
     fun takePhoto() {
-        if (capturing) return
+        if (capturing || preparing || review != null) return
         capturing = true
         flash = true
         val f = File(ctx.cacheDir, "cap_${System.nanoTime()}.jpg")
@@ -206,8 +175,17 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     capturing = false
-                    shots++
-                    vm.store.enqueuePage(docId, f, vm.defaultFilter, detect = true)
+                    preparing = true
+                    scope.launch {
+                        val r = withContext(Dispatchers.Default) {
+                            Scanner.normalizeOriginal(f.path)
+                            val c = Scanner.detectFile(f.path) ?: Scanner.FULL
+                            val bm = Images.load(f, 2000)?.asImageBitmap()
+                            bm?.let { Review(f, it, List(4) { i -> Offset(c[2 * i], c[2 * i + 1]) }) }
+                        }
+                        preparing = false
+                        if (r == null) vm.toast("อ่านภาพไม่สำเร็จ ลองถ่ายใหม่") else review = r
+                    }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -217,8 +195,6 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             })
     }
 
-    val takePhotoRef = rememberUpdatedState({ takePhoto() })
-    val autoRef = rememberUpdatedState(vm.autoCapture)
 
     DisposableEffect(granted) {
         if (!granted) return@DisposableEffect onDispose { }
@@ -261,9 +237,6 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                         mainHandler.post {
                             frameAspect = aspect
                             quad = pts
-                        }
-                        if (tracker.update(pts, now) && autoRef.value) {
-                            mainHandler.post { takePhotoRef.value() }
                         }
                     }
                 } catch (_: Throwable) {
@@ -380,9 +353,9 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             IconButton(onClick = { finish() }) { Icon(Icons.Filled.Close, "ปิด", tint = Color.White) }
             Spacer(Modifier.weight(1f))
             FilterChip(
-                selected = vm.autoCapture,
-                onClick = { vm.setAuto(!vm.autoCapture); tracker.reset() },
-                label = { Text(if (vm.autoCapture) "ถ่ายอัตโนมัติ" else "ถ่ายเอง") },
+                selected = true,
+                onClick = { vm.choosePaper(if (vm.defaultPaper == Paper.A4) Paper.FREE else Paper.A4) },
+                label = { Text("กระดาษ " + vm.defaultPaper.label) },
                 colors = FilterChipDefaults.filterChipColors(
                     labelColor = Color.White, selectedContainerColor = primary, selectedLabelColor = Color.White
                 )
@@ -417,10 +390,10 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             val hint = when {
+                preparing -> "กำลังหาขอบกระดาษ…"
                 pending > 0 -> "กำลังประมวลผล $pending หน้า…"
-                quad == null -> "เล็งกล้องไปที่เอกสาร"
-                vm.autoCapture -> "ถือนิ่งๆ ระบบจะถ่ายให้อัตโนมัติ"
-                else -> "พบขอบเอกสารแล้ว กดถ่ายได้เลย"
+                quad == null -> "เล็งกล้องให้เห็นกระดาษทั้งแผ่น แล้วกดถ่าย"
+                else -> "พบขอบกระดาษแล้ว กดปุ่มถ่ายได้เลย"
             }
             Text(hint, color = Color.White, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(12.dp))
@@ -459,7 +432,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                         .padding(8.dp)
                         .clip(CircleShape)
                         .background(if (capturing) Color.Gray else Color.White)
-                        .clickable(enabled = granted && !capturing) { takePhoto() }
+                        .clickable(enabled = granted && !capturing && !preparing) { takePhoto() }
                 )
                 // Done
                 Box(Modifier.width(110.dp), contentAlignment = Alignment.CenterEnd) {
@@ -468,6 +441,26 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                     }
                 }
             }
+        }
+        review?.let { r ->
+            ReviewOverlay(
+                r,
+                paper = vm.defaultPaper,
+                onPaper = { vm.choosePaper(it) },
+                onChange = { review = r.copy(corners = it) },
+                onRetake = {
+                    r.file.delete(); review = null
+                },
+                onUse = {
+                    val c = r.corners.flatMap { listOf(it.x, it.y) }
+                    vm.store.enqueuePage(
+                        docId, r.file, vm.defaultFilter, detect = false,
+                        corners = if (Scanner.isFull(c)) null else c, paper = vm.defaultPaper
+                    )
+                    shots++
+                    review = null
+                },
+            )
         }
     }
 }
@@ -481,3 +474,70 @@ private fun Modifier.pointerInputTapToFocus(view: PreviewView, camera: Camera?):
 
 private fun Modifier.pointerInputCompat(key: Any?, onTap: (Offset) -> Unit): Modifier =
     this.then(Modifier.pointerInput(key) { detectTapGestures(onTap = onTap) })
+
+private data class Review(val file: File, val image: ImageBitmap, val corners: List<Offset>)
+
+@Composable
+private fun ReviewOverlay(
+    r: Review,
+    paper: Paper,
+    onPaper: (Paper) -> Unit,
+    onChange: (List<Offset>) -> Unit,
+    onRetake: () -> Unit,
+    onUse: () -> Unit,
+) {
+    BackHandler { onRetake() }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF202124))
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Text(
+            "ลากมุมหรือขอบให้ตรงกับกระดาษ",
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(16.dp)
+        )
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            CropEditor(r.image, r.corners, onChange)
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("ขนาดกระดาษ", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+            Paper.entries.forEach { p ->
+                FilterChip(
+                    selected = paper == p,
+                    onClick = { onPaper(p) },
+                    label = { Text(p.label) },
+                    colors = FilterChipDefaults.filterChipColors(labelColor = Color.White)
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { onChange(Scanner.FULL.chunked(2).map { Offset(it[0], it[1]) }) }) {
+                Text("ทั้งภาพ")
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedButton(onClick = onRetake, modifier = Modifier.weight(1f)) { Text("ถ่ายใหม่") }
+            Button(onClick = onUse, modifier = Modifier.weight(1f)) { Text("ใช้ภาพนี้") }
+        }
+    }
+}

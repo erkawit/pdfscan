@@ -129,59 +129,202 @@ object Scanner {
         }
     }
 
-    /**
-     * Sharpens a rough quad: for each side, fits a straight line to the paper's edge pixels
-     * near it at ~1600 px, then intersects neighbouring lines to get precise corners.
-     */
-    fun refine(gray: Mat, q: List<Float>): List<Float> {
+    /** Gray + edge pixels of an image scaled to ~1600 px, for edge following. */
+    private class EdgeImg(gray: Mat) {
         val s = min(1.0, 1600.0 / max(gray.cols(), gray.rows()))
-        val g = Mat()
-        if (s < 1.0) Imgproc.resize(gray, g, Size(), s, s, Imgproc.INTER_AREA) else gray.copyTo(g)
-        val edges = Mat()
-        Imgproc.GaussianBlur(g, edges, Size(5.0, 5.0), 0.0)
-        Imgproc.Canny(edges, edges, 30.0, 90.0)
-        val w = g.cols()
-        val h = g.rows()
-        g.release()
-        val pts = List(4) { Point(q[2 * it].toDouble() * (w - 1), q[2 * it + 1].toDouble() * (h - 1)) }
-        val band = max(6.0, max(w, h) * 0.012)
-        val lines = arrayOfNulls<DoubleArray>(4)
-        val mask = Mat.zeros(h, w, CvType.CV_8UC1)
-        val sel = Mat()
-        val nz = Mat()
-        val nzf = Mat()
-        val line = Mat()
-        for (i in 0 until 4) {
-            val a = pts[i]
-            val b = pts[(i + 1) % 4]
-            val len = dist(a, b)
-            if (len < 20) continue
-            val a2 = Point(a.x + (b.x - a.x) * 0.08, a.y + (b.y - a.y) * 0.08)
-            val b2 = Point(a.x + (b.x - a.x) * 0.92, a.y + (b.y - a.y) * 0.92)
-            mask.setTo(Scalar(0.0))
-            Imgproc.line(mask, a2, b2, Scalar(255.0), (2 * band).roundToInt())
-            Core.bitwise_and(edges, mask, sel)
-            Core.findNonZero(sel, nz)
-            if (nz.rows() < len * 0.3) continue
-            nz.convertTo(nzf, CvType.CV_32F)
-            Imgproc.fitLine(nzf, line, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
-            lines[i] = doubleArrayOf(line.get(0, 0)[0], line.get(1, 0)[0], line.get(2, 0)[0], line.get(3, 0)[0])
-        }
-        mask.release(); sel.release(); nz.release(); nzf.release(); line.release(); edges.release()
+        val w: Int
+        val h: Int
+        private val g: ByteArray
+        private val e: ByteArray
 
-        val out = ArrayList<Float>(8)
-        for (i in 0 until 4) {
-            val l1 = lines[(i + 3) % 4] // side ending at corner i
-            val l2 = lines[i] // side starting at corner i
-            var p = pts[i]
-            if (l1 != null && l2 != null) {
-                val cross = l1[0] * l2[1] - l1[1] * l2[0]
-                if (abs(cross) > 1e-6) {
-                    val t = ((l2[2] - l1[2]) * l2[1] - (l2[3] - l1[3]) * l2[0]) / cross
-                    val c = Point(l1[2] + t * l1[0], l1[3] + t * l1[1])
-                    if (dist(c, p) < band * 3) p = c
+        init {
+            val sm = Mat()
+            if (s < 1.0) Imgproc.resize(gray, sm, Size(), s, s, Imgproc.INTER_AREA) else gray.copyTo(sm)
+            val ed = Mat()
+            Imgproc.GaussianBlur(sm, ed, Size(5.0, 5.0), 0.0)
+            Imgproc.Canny(ed, ed, 30.0, 90.0)
+            w = sm.cols(); h = sm.rows()
+            g = ByteArray(w * h).also { sm.get(0, 0, it) }
+            e = ByteArray(w * h).also { ed.get(0, 0, it) }
+            sm.release(); ed.release()
+        }
+
+        fun gv(x: Double, y: Double): Int {
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            if (xi < 0 || yi < 0 || xi >= w || yi >= h) return -1
+            return g[yi * w + xi].toInt() and 0xFF
+        }
+
+        fun ev(x: Double, y: Double): Boolean {
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            return xi in 0 until w && yi in 0 until h && e[yi * w + xi].toInt() != 0
+        }
+    }
+
+    private class SideSamples(val t: DoubleArray, val d: DoubleArray, val nx: Double, val ny: Double)
+
+    /**
+     * Finds the paper edge along side a->b at n points: offsets (along the inward normal) of edge
+     * pixels where the inside is paper and the outside looks like the background. Lines printed
+     * on the page (tables, borders) fail that test, so they are never mistaken for the edge.
+     */
+    private fun sideSamples(im: EdgeImg, a: Point, b: Point, cx: Double, cy: Double, r: Int, n: Int): SideSamples? {
+        val len = dist(a, b)
+        if (len < 40) return null
+        var nx = -(b.y - a.y) / len
+        var ny = (b.x - a.x) / len
+        if ((cx - (a.x + b.x) / 2) * nx + (cy - (a.y + b.y) / 2) * ny < 0) {
+            nx = -nx; ny = -ny
+        }
+        fun level(off: Double): List<Int> = (0 until 15).map { k ->
+            val t = 0.1 + 0.8 * k / 14
+            im.gv(a.x + (b.x - a.x) * t + nx * off, a.y + (b.y - a.y) * t + ny * off)
+        }.filter { it >= 0 }
+        val bgs = level(-(r + 14.0)).sorted()
+        val bg: Double? = if (bgs.size >= 5) bgs[bgs.size / 2].toDouble() else null
+        val pps = level(r + 14.0).sorted()
+        val paper = if (pps.isNotEmpty()) pps[(pps.size * 3 / 4).coerceAtMost(pps.size - 1)].toDouble() else 255.0
+        if (bg != null && paper - bg < 20) return null // no contrast: the edge can't be trusted
+        val tol = if (bg != null) max(18.0, 0.35 * (paper - bg)) else 0.0
+
+        val ts = ArrayList<Double>()
+        val cs = ArrayList<DoubleArray>()
+        for (k in 0 until n) {
+            val tt = (k + 1).toDouble() / (n + 1)
+            val px = a.x + (b.x - a.x) * tt
+            val py = a.y + (b.y - a.y) * tt
+            val cands = ArrayList<Double>()
+            var run = Int.MIN_VALUE
+            for (di in -r..r + 1) {
+                val edge = di <= r && im.ev(px + nx * di, py + ny * di)
+                if (edge && run == Int.MIN_VALUE) run = di
+                if (!edge && run != Int.MIN_VALUE) {
+                    val mid = (run + di - 1) / 2.0
+                    run = Int.MIN_VALUE
+                    val iv = im.gv(px + nx * (mid + 5), py + ny * (mid + 5))
+                    if (iv < 0) continue
+                    var ok = true
+                    for (off in intArrayOf(5, 12)) {
+                        val ov = im.gv(px - nx * (off - mid), py - ny * (off - mid))
+                        if (ov < 0) continue
+                        if (iv < ov + 15 || (bg != null && abs(ov - bg) > tol)) {
+                            ok = false; break
+                        }
+                    }
+                    if (ok) cands += mid
                 }
             }
+            if (cands.isNotEmpty()) {
+                ts += tt; cs += cands.toDoubleArray()
+            }
+        }
+        if (ts.size < n * 0.5) return null
+
+        // Dynamic programming: the smoothest chain of candidates from corner to corner.
+        var prevD = doubleArrayOf(0.0)
+        var prevCost = doubleArrayOf(0.0)
+        val backs = ArrayList<IntArray>()
+        for (cands in cs) {
+            val cost = DoubleArray(cands.size)
+            val back = IntArray(cands.size)
+            for (j in cands.indices) {
+                var best = Double.MAX_VALUE
+                for (pj in prevD.indices) {
+                    val v = prevCost[pj] + abs(cands[j] - prevD[pj])
+                    if (v < best) {
+                        best = v; back[j] = pj
+                    }
+                }
+                cost[j] = best + 0.1 * abs(cands[j])
+            }
+            backs += back
+            prevD = cands; prevCost = cost
+        }
+        var j = prevD.indices.minBy { prevCost[it] + abs(prevD[it]) }
+        val ds = DoubleArray(cs.size)
+        for (li in cs.indices.reversed()) {
+            ds[li] = cs[li][j]
+            j = backs[li][j]
+        }
+        return SideSamples(ts.toDoubleArray(), ds, nx, ny)
+    }
+
+    private class Fit(val coef: DoubleArray, val rms: Double, val kept: Int)
+
+    /** Robust least squares (outliers dropped over 3 rounds) of y against the given basis functions. */
+    private fun robustFit(t: DoubleArray, y: DoubleArray, basis: List<(Double) -> Double>): Fit? {
+        val m = basis.size
+        val x = Array(t.size) { i -> DoubleArray(m) { basis[it](t[i]) } }
+        var keep = BooleanArray(t.size) { true }
+        var coef = DoubleArray(m)
+        var res = DoubleArray(t.size)
+        repeat(3) {
+            val ata = Array(m) { DoubleArray(m) }
+            val atb = DoubleArray(m)
+            for (i in t.indices) if (keep[i]) {
+                for (p in 0 until m) {
+                    atb[p] += x[i][p] * y[i]
+                    for (q in 0 until m) ata[p][q] += x[i][p] * x[i][q]
+                }
+            }
+            coef = solve(ata, atb) ?: return null
+            res = DoubleArray(t.size) { i -> y[i] - (0 until m).sumOf { x[i][it] * coef[it] } }
+            val kr = t.indices.filter { keep[it] }.map { abs(res[it]) }.sorted()
+            val mad = (if (kr.isEmpty()) 0.0 else kr[kr.size / 2]) + 0.5
+            keep = BooleanArray(t.size) { abs(res[it]) < 3 * mad + 1 }
+        }
+        val kept = keep.count { it }
+        if (kept == 0) return null
+        val rms = kotlin.math.sqrt(t.indices.filter { keep[it] }.sumOf { res[it] * res[it] } / kept)
+        return Fit(coef, rms, kept)
+    }
+
+    private fun solve(a: Array<DoubleArray>, b: DoubleArray): DoubleArray? {
+        val n = b.size
+        val m = Array(n) { i -> a[i].copyOf(n + 1).also { it[n] = b[i] } }
+        for (c in 0 until n) {
+            val p = (c until n).maxBy { abs(m[it][c]) }
+            if (abs(m[p][c]) < 1e-12) return null
+            val tmp = m[c]; m[c] = m[p]; m[p] = tmp
+            for (r in 0 until n) if (r != c) {
+                val f = m[r][c] / m[c][c]
+                for (k in c..n) m[r][k] -= f * m[c][k]
+            }
+        }
+        return DoubleArray(n) { m[it][n] / m[it][it] }
+    }
+
+    /**
+     * Sharpens a rough quad at ~1600 px: follows each paper edge, fits a gentle curve to it and
+     * moves every corner to where its two edges actually end.
+     */
+    fun refine(gray: Mat, q: List<Float>): List<Float> {
+        val im = EdgeImg(gray)
+        val w = im.w
+        val h = im.h
+        val pts = List(4) { Point(q[2 * it].toDouble() * (w - 1), q[2 * it + 1].toDouble() * (h - 1)) }
+        val cx = pts.sumOf { it.x } / 4
+        val cy = pts.sumOf { it.y } / 4
+        val r = max(6.0, max(w, h) * 0.012).toInt()
+        val quad: List<(Double) -> Double> = listOf({ _ -> 1.0 }, { t -> t }, { t -> t * t })
+        // per side: inward normal, offset at start (t=0), offset at end (t=1)
+        val ends = arrayOfNulls<DoubleArray>(4)
+        for (i in 0 until 4) {
+            val ss = sideSamples(im, pts[i], pts[(i + 1) % 4], cx, cy, r, 30) ?: continue
+            val f = robustFit(ss.t, ss.d, quad) ?: continue
+            if (f.kept < 15) continue
+            ends[i] = doubleArrayOf(ss.nx, ss.ny, f.coef[0], f.coef[0] + f.coef[1] + f.coef[2])
+        }
+        val out = ArrayList<Float>(8)
+        for (i in 0 until 4) {
+            var mx = 0.0
+            var my = 0.0
+            ends[(i + 3) % 4]?.let { mx += it[0] * it[3]; my += it[1] * it[3] } // previous side's end
+            ends[i]?.let { mx += it[0] * it[2]; my += it[1] * it[2] } // next side's start
+            var p = pts[i]
+            if (hypot(mx, my) < r * 3) p = Point(p.x + mx, p.y + my)
             out += (p.x / (w - 1)).toFloat().coerceIn(0f, 1f)
             out += (p.y / (h - 1)).toFloat().coerceIn(0f, 1f)
         }
@@ -362,117 +505,36 @@ object Scanner {
     }
 
     /**
-     * Follows the real paper edge along each side (it may be curved when the sheet is bent,
-     * curled or not lying flat). Returns points on the edge in source coordinates, or null
-     * for a side that is straight or could not be traced.
+     * Follows the real paper edge along each side (it may be curved when the sheet is bent or
+     * not lying flat). Each traced edge is a smooth cubic curve, so the result can only bend
+     * gently, never wave. Returns edge points in source coordinates, or null for a side that is
+     * straight or could not be traced with confidence.
      */
     private fun traceSides(src: Mat, p: List<Point>): List<List<Point>?> {
-        val s = min(1.0, 1600.0 / max(src.cols(), src.rows()))
-        val g = Mat()
-        Imgproc.cvtColor(src, g, Imgproc.COLOR_BGR2GRAY)
-        if (s < 1.0) Imgproc.resize(g, g, Size(), s, s, Imgproc.INTER_AREA)
-        val e = Mat()
-        Imgproc.GaussianBlur(g, e, Size(5.0, 5.0), 0.0)
-        Imgproc.Canny(e, e, 30.0, 90.0)
-        val w = g.cols()
-        val h = g.rows()
-        val ga = ByteArray(w * h).also { g.get(0, 0, it) }
-        val ea = ByteArray(w * h).also { e.get(0, 0, it) }
-        g.release(); e.release()
-
-        fun gv(x: Double, y: Double): Int {
-            val xi = x.roundToInt()
-            val yi = y.roundToInt()
-            if (xi < 0 || yi < 0 || xi >= w || yi >= h) return -1
-            return ga[yi * w + xi].toInt() and 0xFF
-        }
-
-        fun ev(x: Double, y: Double): Boolean {
-            val xi = x.roundToInt()
-            val yi = y.roundToInt()
-            return xi in 0 until w && yi in 0 until h && ea[yi * w + xi].toInt() != 0
-        }
-
+        val gray = Mat()
+        Imgproc.cvtColor(src, gray, Imgproc.COLOR_BGR2GRAY)
+        val im = EdgeImg(gray)
+        gray.release()
+        val s = im.s
         val q = p.map { Point(it.x * s, it.y * s) }
         val cx = q.sumOf { it.x } / 4
         val cy = q.sumOf { it.y } / 4
+        val cubic: List<(Double) -> Double> = listOf({ t -> t * (1 - t) }, { t -> t * t * (1 - t) })
         return List(4) { i ->
             val a = q[i]
             val b = q[(i + 1) % 4]
             val len = dist(a, b)
-            if (len < 40) return@List null
-            val dx = (b.x - a.x) / len
-            val dy = (b.y - a.y) / len
-            var nx = -dy
-            var ny = dx
-            if ((cx - (a.x + b.x) / 2) * nx + (cy - (a.y + b.y) / 2) * ny < 0) {
-                nx = -nx; ny = -ny
-            }
-            val r = max(8.0, min(max(w, h) * 0.06, 0.2 * len)).toInt()
-            val n = 30
-            val samplesT = ArrayList<Double>()
-            val samplesC = ArrayList<DoubleArray>()
-            for (k in 0 until n) {
-                val tt = (k + 1).toDouble() / (n + 1)
-                val px = a.x + (b.x - a.x) * tt
-                val py = a.y + (b.y - a.y) * tt
-                val cands = ArrayList<Double>()
-                var run = Int.MIN_VALUE
-                for (di in -r..r + 1) {
-                    val edge = di <= r && ev(px + nx * di, py + ny * di)
-                    if (edge && run == Int.MIN_VALUE) run = di
-                    if (!edge && run != Int.MIN_VALUE) {
-                        val mid = (run + di - 1) / 2.0
-                        run = Int.MIN_VALUE
-                        // Paper is brighter on the inside of its edge.
-                        val iv = gv(px + nx * (mid + 5), py + ny * (mid + 5))
-                        val ov = gv(px + nx * (mid - 5), py + ny * (mid - 5))
-                        if (iv >= 0 && ov >= 0 && iv < ov + 6) continue
-                        cands += mid
-                    }
-                }
-                if (cands.isNotEmpty()) {
-                    samplesT += tt; samplesC += cands.toDoubleArray()
-                }
-            }
-            if (samplesT.size < n * 0.4) return@List null
-
-            // Dynamic programming: the smoothest chain of edge candidates from corner to corner.
-            var prevD = doubleArrayOf(0.0)
-            var prevCost = doubleArrayOf(0.0)
-            val backs = ArrayList<IntArray>()
-            val layers = ArrayList<DoubleArray>()
-            for (cands in samplesC) {
-                val cost = DoubleArray(cands.size)
-                val back = IntArray(cands.size)
-                for (j in cands.indices) {
-                    var best = Double.MAX_VALUE
-                    for (pj in prevD.indices) {
-                        val v = prevCost[pj] + abs(cands[j] - prevD[pj])
-                        if (v < best) {
-                            best = v; back[j] = pj
-                        }
-                    }
-                    cost[j] = best + 0.03 * abs(cands[j])
-                }
-                layers += cands; backs += back
-                prevD = cands; prevCost = cost
-            }
-            var j = prevD.indices.minBy { prevCost[it] + abs(prevD[it]) }
-            val ds = DoubleArray(layers.size)
-            for (li in layers.indices.reversed()) {
-                ds[li] = layers[li][j]
-                j = backs[li][j]
-            }
-            val sm = DoubleArray(ds.size) { k ->
-                val lo = max(0, k - 1)
-                val hi = min(ds.size - 1, k + 1)
-                ds.slice(lo..hi).sorted()[(hi - lo) / 2]
-            }
-            if (sm.maxOf { abs(it) } < 1.0) return@List null
-            List(sm.size) { k ->
-                val tt = samplesT[k]
-                Point((a.x + (b.x - a.x) * tt + nx * sm[k]) / s, (a.y + (b.y - a.y) * tt + ny * sm[k]) / s)
+            val r = max(8.0, min(max(im.w, im.h) * 0.04, 0.15 * len)).toInt()
+            val n = 40
+            val ss = sideSamples(im, a, b, cx, cy, r, n) ?: return@List null
+            val f = robustFit(ss.t, ss.d, cubic) ?: return@List null
+            fun fit(t: Double) = t * (1 - t) * (f.coef[0] + f.coef[1] * t)
+            val maxDev = (0..100).maxOf { abs(fit(it / 100.0)) }
+            if (f.kept < n * 0.5 || f.rms > 4.0 || maxDev < 1.5 || maxDev > max(im.w, im.h) * 0.035) return@List null
+            (1..30).map { k ->
+                val t = k / 31.0
+                val d = fit(t)
+                Point((a.x + (b.x - a.x) * t + ss.nx * d) / s, (a.y + (b.y - a.y) * t + ss.ny * d) / s)
             }
         }
     }

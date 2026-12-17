@@ -375,7 +375,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             Spacer(Modifier.width(6.dp))
             FilterChip(
                 selected = vm.reviewShots,
-                onClick = { vm.setReviewShots(!vm.reviewShots) },
+                onClick = { vm.toggleReview(!vm.reviewShots) },
                 label = { Text(if (vm.reviewShots) "ตรวจขอบ" else "ถ่ายรัว") },
                 colors = FilterChipDefaults.filterChipColors(
                     labelColor = Color.White, selectedContainerColor = primary, selectedLabelColor = Color.White

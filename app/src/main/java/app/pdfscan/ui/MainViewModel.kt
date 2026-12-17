@@ -47,7 +47,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var reviewShots by mutableStateOf(prefs.getBoolean("review", true))
         private set
 
-    fun setReviewShots(v: Boolean) {
+    fun toggleReview(v: Boolean) {
         reviewShots = v; prefs.edit().putBoolean("review", v).apply()
     }
 

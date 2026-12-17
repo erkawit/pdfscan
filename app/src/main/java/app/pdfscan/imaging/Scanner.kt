@@ -297,8 +297,9 @@ object Scanner {
     }
 
     /**
-     * Sharpens a rough quad at ~1600 px: follows each paper edge, fits a gentle curve to it and
-     * moves every corner to where its two edges actually end.
+     * Sharpens a rough quad at ~1600 px: follows each paper edge, fits a line (or a gentle curve
+     * when the sheet is bent) to it, and puts every corner where its two edges cross. Corners
+     * therefore stay exact even when the real corner is rounded, dog-eared or hidden.
      */
     fun refine(gray: Mat, q: List<Float>): List<Float> {
         val im = EdgeImg(gray)
@@ -308,35 +309,71 @@ object Scanner {
         val cx = pts.sumOf { it.x } / 4
         val cy = pts.sumOf { it.y } / 4
         val r = max(6.0, max(w, h) * 0.012).toInt()
+        val lin: List<(Double) -> Double> = listOf({ _ -> 1.0 }, { t -> t })
         val quad: List<(Double) -> Double> = listOf({ _ -> 1.0 }, { t -> t }, { t -> t * t })
         // per side: inward normal, offset at start (t=0), offset at end (t=1)
         val ends = arrayOfNulls<DoubleArray>(4)
         for (i in 0 until 4) {
             val ss = sideSamples(im, pts[i], pts[(i + 1) % 4], cx, cy, r, 30) ?: continue
-            val f = robustFit(ss.t, ss.d, quad) ?: continue
-            if (f.kept < 15) continue
-            ends[i] = doubleArrayOf(ss.nx, ss.ny, f.coef[0], f.coef[0] + f.coef[1] + f.coef[2])
+            val fl = robustFit(ss.t, ss.d, lin)
+            val fq = robustFit(ss.t, ss.d, quad)
+            val curved = fq != null && fq.kept >= 15 &&
+                (fl == null || (fl.rms > 1.5 && fq.rms < fl.rms * 0.7))
+            ends[i] = if (curved) {
+                doubleArrayOf(ss.nx, ss.ny, fq!!.coef[0], fq.coef[0] + fq.coef[1] + fq.coef[2])
+            } else {
+                if (fl == null || fl.kept < 15) continue
+                doubleArrayOf(ss.nx, ss.ny, fl.coef[0], fl.coef[0] + fl.coef[1])
+            }
+        }
+        // Each traced side as a line through its two (moved) end points.
+        val lines = List(4) { i ->
+            ends[i]?.let {
+                val a = pts[i]
+                val b = pts[(i + 1) % 4]
+                Point(a.x + it[0] * it[2], a.y + it[1] * it[2]) to Point(b.x + it[0] * it[3], b.y + it[1] * it[3])
+            }
         }
         val out = ArrayList<Float>(8)
         for (i in 0 until 4) {
-            var mx = 0.0
-            var my = 0.0
-            ends[(i + 3) % 4]?.let { mx += it[0] * it[3]; my += it[1] * it[3] } // previous side's end
-            ends[i]?.let { mx += it[0] * it[2]; my += it[1] * it[2] } // next side's start
             var p = pts[i]
-            if (hypot(mx, my) < r * 3) p = Point(p.x + mx, p.y + my)
+            val prev = lines[(i + 3) % 4]
+            val next = lines[i]
+            val x = if (prev != null && next != null) intersect(prev.first, prev.second, next.first, next.second) else null
+            if (x != null && dist(x, p) < r * 4) {
+                p = x
+            } else {
+                var mx = 0.0
+                var my = 0.0
+                ends[(i + 3) % 4]?.let { mx += it[0] * it[3]; my += it[1] * it[3] } // previous side's end
+                ends[i]?.let { mx += it[0] * it[2]; my += it[1] * it[2] } // next side's start
+                if (hypot(mx, my) < r * 3) p = Point(p.x + mx, p.y + my)
+            }
             out += (p.x / (w - 1)).toFloat().coerceIn(0f, 1f)
             out += (p.y / (h - 1)).toFloat().coerceIn(0f, 1f)
         }
         return out
     }
 
+    /** Crossing point of line a1-a2 with line b1-b2, or null when they are (nearly) parallel. */
+    private fun intersect(a1: Point, a2: Point, b1: Point, b2: Point): Point? {
+        val dax = a2.x - a1.x
+        val day = a2.y - a1.y
+        val dbx = b2.x - b1.x
+        val dby = b2.y - b1.y
+        val den = dax * dby - day * dbx
+        if (abs(den) < 1e-6 * hypot(dax, day) * hypot(dbx, dby)) return null
+        val t = ((b1.x - a1.x) * dby - (b1.y - a1.y) * dbx) / den
+        return Point(a1.x + dax * t, a1.y + day * t)
+    }
+
     private fun findQuad(bin: Mat, imgArea: Double, hull: Boolean): Array<Point>? {
         val contours = ArrayList<MatOfPoint>()
         val hier = Mat()
-        Imgproc.findContours(bin, contours, hier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+        Imgproc.findContours(bin, contours, hier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_NONE)
         hier.release()
         var best: Array<Point>? = null
+        var bestRaw: Array<Point>? = null
         var bestArea = imgArea * 0.15
         for (c in contours) {
             val r = Imgproc.boundingRect(c)
@@ -364,12 +401,56 @@ object Scanner {
                 if (area > bestArea && Imgproc.isContourConvex(mp) && goodAngles(order(arr))) {
                     bestArea = area
                     best = arr
+                    bestRaw = raw
                 }
                 mp.release()
             }
             c2f.release(); approx.release(); c.release()
         }
-        return best
+        val b = best ?: return null
+        return snapToSides(order(b), bestRaw!!).toTypedArray()
+    }
+
+    /**
+     * Fits a straight line to the outline points along each side of a rough quad and puts the
+     * corners where those lines cross. A folded, torn or rounded corner cuts the outline short,
+     * so its polygon vertex sits inside the paper; the crossing of the two edges is the real corner.
+     */
+    private fun snapToSides(q: List<Point>, outline: Array<Point>): List<Point> {
+        val diag = max(dist(q[0], q[2]), dist(q[1], q[3]))
+        val tol = 0.05 * diag
+        val lines = arrayOfNulls<Pair<Point, Point>>(4)
+        for (i in 0 until 4) {
+            val a = q[i]
+            val b = q[(i + 1) % 4]
+            val len = dist(a, b)
+            if (len < 10) continue
+            val ux = (b.x - a.x) / len
+            val uy = (b.y - a.y) / len
+            val sel = outline.filter { p ->
+                val t = ((p.x - a.x) * ux + (p.y - a.y) * uy) / len
+                t in 0.15..0.85 && abs((p.x - a.x) * uy - (p.y - a.y) * ux) < tol
+            }
+            if (sel.size < 20) continue
+            val m = MatOfPoint2f(*sel.toTypedArray())
+            val line = Mat()
+            Imgproc.fitLine(m, line, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
+            val v = FloatArray(4)
+            line.get(0, 0, v)
+            m.release(); line.release()
+            val p0 = Point(v[2].toDouble(), v[3].toDouble())
+            lines[i] = p0 to Point(p0.x + v[0] * len, p0.y + v[1] * len)
+        }
+        val out = List(4) { i ->
+            val prev = lines[(i + 3) % 4]
+            val next = lines[i]
+            val x = if (prev != null && next != null) intersect(prev.first, prev.second, next.first, next.second) else null
+            if (x != null && dist(x, q[i]) < 0.12 * diag) x else q[i]
+        }
+        val mp = MatOfPoint(*out.toTypedArray())
+        val ok = Imgproc.isContourConvex(mp) && goodAngles(out)
+        mp.release()
+        return if (ok) out else q
     }
 
     /** Orders 4 points as top-left, top-right, bottom-right, bottom-left. */
@@ -437,14 +518,29 @@ object Scanner {
 
     // ------------------------------------------------------------------ rendering
 
-    /** Renders a page from its original image into a JPEG at outPath. */
-    fun render(origPath: String, page: Page, outPath: String) {
+    /**
+     * Renders a page from its original image into a JPEG at outPath. With autoRotate the page is
+     * also turned upright by reading which way its text runs. Returns the rotation applied.
+     */
+    fun render(origPath: String, page: Page, outPath: String, autoRotate: Boolean = false): Int {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
         var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper == Paper.A4, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
         if (crop) m = trimEdges(m)
-        m = rotate(m, page.rotation)
+        var rotation = page.rotation
+        if ((crop && page.flatten) || autoRotate) {
+            val layout = try {
+                TextLayout.of(m)
+            } catch (t: Throwable) {
+                Log.e(TAG, "text layout failed", t); null
+            }
+            if (layout != null) {
+                if (crop && page.flatten) m = deskew(m, layout.skew)
+                if (autoRotate) rotation = layout.upright
+            }
+        }
+        m = rotate(m, rotation)
         val out = when (page.filter) {
             Filter.ORIGINAL -> m
             Filter.COLOR -> color(m)
@@ -454,6 +550,26 @@ object Scanner {
         val q = if (page.filter == Filter.BW) 85 else 90
         Imgcodecs.imwrite(outPath, out, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, q))
         out.release()
+        return rotation
+    }
+
+    /**
+     * Turns the page by a small angle (degrees, as measured by [TextLayout]) so its text lines
+     * run exactly straight, zooming in just enough that no corner is left empty.
+     */
+    private fun deskew(m: Mat, angle: Double): Mat {
+        if (abs(angle) < 0.3) return m
+        val w = m.cols().toDouble()
+        val h = m.rows().toDouble()
+        val r = Math.toRadians(abs(angle))
+        val c = kotlin.math.cos(r)
+        val sn = kotlin.math.sin(r)
+        val zoom = max((w * c + h * sn) / w, (w * sn + h * c) / h)
+        val t = Imgproc.getRotationMatrix2D(Point(w / 2, h / 2), angle, zoom)
+        val out = Mat()
+        Imgproc.warpAffine(m, out, t, m.size(), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+        t.release(); m.release()
+        return out
     }
 
     private fun limit(m: Mat, maxSide: Double): Mat {

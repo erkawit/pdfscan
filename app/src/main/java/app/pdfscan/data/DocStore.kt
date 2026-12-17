@@ -138,8 +138,10 @@ class DocStore(private val ctx: Context) {
             }
             Scanner.normalizeOriginal(o.path)
             val corners = preset ?: if (detect) Scanner.detectFile(o.path) else null
-            val page = Page(id, corners, 0, filter, 0, paper)
-            Scanner.render(o.path, page, processed(docId, page).path)
+            var page = Page(id, corners, 0, filter, 0, paper)
+            // Scanned paper is turned upright automatically (landscape sheets, upside-down shots).
+            val rotation = Scanner.render(o.path, page, processed(docId, page).path, autoRotate = corners != null)
+            page = page.copy(rotation = rotation)
             mutate(docId) { it.copy(pages = it.pages + page) }
             page
         }

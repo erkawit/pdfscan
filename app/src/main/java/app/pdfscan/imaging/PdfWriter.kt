@@ -66,7 +66,7 @@ object PdfWriter {
     /** Short side of every page in points (A4 width). */
     private const val SHORT_SIDE_PT = 595.28
 
-    fun write(out: File, jpegs: List<File>, title: String, subject: String) {
+    fun write(out: File, jpegs: List<File>, papers: List<Paper>, title: String, subject: String) {
         val n = jpegs.size
         val total = 3 + 3 * n
         val offsets = LongArray(total + 1)
@@ -92,7 +92,7 @@ object PdfWriter {
                 val contentId = pageId + 1
                 val imageId = pageId + 2
                 val ratio = max(info.width, info.height).toDouble() / min(info.width, info.height)
-                val std = Paper.entries.firstOrNull { it.ratio != null && abs(ratio - it.ratio) < 0.012 }
+                val std = papers.getOrNull(i)?.takeIf { it.ratio != null && abs(ratio - it.ratio) < 0.05 }
                 val (pw, ph) = if (std != null) {
                     // Real paper size; landscape sheets get a landscape page.
                     if (info.width <= info.height) std.shortPt to std.longPt else std.longPt to std.shortPt

@@ -265,7 +265,7 @@ class DocStore(private val ctx: Context) {
         }
         val dir = File(ctx.cacheDir, "share").apply { deleteRecursively(); mkdirs() }
         val out = File(dir, safeName(d.title) + ".pdf")
-        PdfWriter.write(out, files, d.title, "pdfscan:${d.id}")
+        PdfWriter.write(out, files, d.pages.map { it.paper }, d.title, "pdfscan:${d.id}")
         out
     }
 

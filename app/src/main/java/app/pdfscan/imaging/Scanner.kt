@@ -527,7 +527,10 @@ object Scanner {
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
         var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper.ratio, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
-        if (crop) m = trimEdges(m)
+        if (crop) {
+            m = trimEdges(m)
+            page.paper.ratio?.let { m = fitRatio(m, it) }
+        }
         var rotation = page.rotation
         if ((crop && page.flatten) || autoRotate) {
             val layout = try {
@@ -570,6 +573,18 @@ object Scanner {
         Imgproc.warpAffine(m, out, t, m.size(), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
         t.release(); m.release()
         return out
+    }
+
+    /** Restores exact paper proportions (keeping orientation) after edge trimming. */
+    private fun fitRatio(m: Mat, ratio: Double): Mat {
+        val w = m.cols()
+        val h = m.rows()
+        val (nw, nh) = if (h >= w) (h / ratio).roundToInt() to h else w to (w / ratio).roundToInt()
+        if (nw == w && nh == h) return m
+        val o = Mat()
+        Imgproc.resize(m, o, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        m.release()
+        return o
     }
 
     private fun limit(m: Mat, maxSide: Double): Mat {

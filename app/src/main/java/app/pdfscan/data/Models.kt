@@ -14,10 +14,18 @@ enum class Filter(val label: String) {
     }
 }
 
-/** Output paper shape. A4 forces the cropped page to exactly 1 : 1.414. */
-enum class Paper(val label: String) {
-    A4("A4"),
-    FREE("ตามจริง");
+/**
+ * Output paper size. A fixed size forces the cropped page to its exact proportions (keeping the
+ * sheet's portrait/landscape orientation) and gives the PDF page its real size in points.
+ * AUTO is only a capture setting: it is resolved to A4 / RECEIPT / FREE for each page.
+ */
+enum class Paper(val label: String, val ratio: Double?, val shortPt: Double, val longPt: Double) {
+    AUTO("อัตโนมัติ", null, 0.0, 0.0),
+    A4("A4", 1.41421356, 595.28, 841.89),
+    RECEIPT("ใบเสร็จ 8×11\"", 11.0 / 8.0, 576.0, 792.0),
+    FREE("ตามจริง", null, 0.0, 0.0);
+
+    val fixed get() = ratio != null
 
     companion object {
         fun parse(s: String?): Paper = entries.firstOrNull { it.name == s } ?: FREE

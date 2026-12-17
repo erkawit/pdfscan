@@ -40,15 +40,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var defaultFilter by mutableStateOf(Filter.parse(prefs.getString("filter", Filter.COLOR.name)))
         private set
-    var defaultPaper by mutableStateOf(Paper.parse(prefs.getString("paper", Paper.A4.name)))
+    var defaultPaper by mutableStateOf(Paper.parse(prefs.getString("paper2", Paper.AUTO.name)))
         private set
+
+    /** Show the edge check after every shot (off = shoot sheet after sheet without stopping). */
+    var reviewShots by mutableStateOf(prefs.getBoolean("review", true))
+        private set
+
+    fun setReviewShots(v: Boolean) {
+        reviewShots = v; prefs.edit().putBoolean("review", v).apply()
+    }
 
     fun chooseFilter(f: Filter) {
         defaultFilter = f; prefs.edit().putString("filter", f.name).apply()
     }
 
     fun choosePaper(p: Paper) {
-        defaultPaper = p; prefs.edit().putString("paper", p.name).apply()
+        defaultPaper = p; prefs.edit().putString("paper2", p.name).apply()
     }
 
     fun push(s: Screen) {
@@ -93,7 +101,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         toast("บันทึกแล้ว: $path")
     }
 
-    fun importImages(docId: String, uris: List<Uri>) = act { store.importImages(docId, uris, defaultFilter) }
+    fun importImages(docId: String, uris: List<Uri>) = act { store.importImages(docId, uris, defaultFilter, defaultPaper) }
     fun updatePage(docId: String, pageId: String, t: (Page) -> Page) = act { store.updatePage(docId, pageId, t) }
     fun applyFilterAll(docId: String, f: Filter) = act {
         chooseFilter(f); store.applyFilterAll(docId, f)

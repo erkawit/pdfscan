@@ -526,7 +526,7 @@ object Scanner {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
-        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper == Paper.A4, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
+        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper.ratio, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
         if (crop) m = trimEdges(m)
         var rotation = page.rotation
         if ((crop && page.flatten) || autoRotate) {
@@ -584,17 +584,76 @@ object Scanner {
 
     private fun dist(a: Point, b: Point) = hypot(a.x - b.x, a.y - b.y)
 
-    const val A4_RATIO = 1.41421356
+    /** True when the quad (normalized corners of an image w x h) is wider than tall. */
+    fun isLandscape(c: List<Float>, w: Int, h: Int): Boolean {
+        val p = List(4) { Point(c[2 * it] * w.toDouble(), c[2 * it + 1] * h.toDouble()) }
+        return max(dist(p[0], p[1]), dist(p[3], p[2])) > max(dist(p[0], p[3]), dist(p[1], p[2]))
+    }
 
-    private fun warp(src: Mat, c: List<Float>, maxSide: Double, a4: Boolean, flatten: Boolean): Mat {
+    /**
+     * Picks the paper size of a captured sheet: pink paper is the 8x11" receipt, a clearly
+     * non-standard shape (square-ish or long strip) is kept as is, anything else is A4.
+     */
+    fun classifyPaper(path: String, corners: List<Float>?): Paper {
+        val src = Imgcodecs.imread(path, Imgcodecs.IMREAD_REDUCED_COLOR_4)
+        if (src.empty()) return Paper.A4
+        try {
+            val c = corners ?: FULL
+            val w = (src.cols() - 1).toDouble()
+            val h = (src.rows() - 1).toDouble()
+            val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
+            val ow = max(dist(p[0], p[1]), dist(p[3], p[2]))
+            val oh = max(dist(p[0], p[3]), dist(p[1], p[2]))
+            if (ow < 10 || oh < 10) return Paper.A4
+            val ratio = max(ow, oh) / min(ow, oh)
+            // Sample the paper colour from the middle of the sheet, ignoring ink.
+            val dw = 160.0
+            val dh = 160.0
+            val t = Imgproc.getPerspectiveTransform(
+                MatOfPoint2f(p[0], p[1], p[2], p[3]),
+                MatOfPoint2f(Point(0.0, 0.0), Point(dw - 1, 0.0), Point(dw - 1, dh - 1), Point(0.0, dh - 1))
+            )
+            val flat = Mat()
+            Imgproc.warpPerspective(src, flat, t, Size(dw, dh))
+            t.release()
+            val mid = Mat(flat, Rect(16, 16, 128, 128)).clone()
+            flat.release()
+            val lab = Mat()
+            Imgproc.cvtColor(mid, lab, Imgproc.COLOR_BGR2Lab)
+            mid.release()
+            val ch = ArrayList<Mat>()
+            Core.split(lab, ch)
+            lab.release()
+            val mask = Mat()
+            val lMean = Core.mean(ch[0]).`val`[0]
+            Imgproc.threshold(ch[0], mask, lMean * 0.85, 255.0, Imgproc.THRESH_BINARY) // paper, not ink
+            val a = Core.mean(ch[1], mask).`val`[0] - 128
+            val b = Core.mean(ch[2], mask).`val`[0] - 128
+            ch.forEach { it.release() }; mask.release()
+            val pink = a > 7 && a > b + 3
+            return when {
+                pink -> Paper.RECEIPT
+                ratio < 1.2 || ratio > 1.7 -> Paper.FREE
+                else -> Paper.A4
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "classify failed", t)
+            return Paper.A4
+        } finally {
+            src.release()
+        }
+    }
+
+    private fun warp(src: Mat, c: List<Float>, maxSide: Double, paperRatio: Double?, flatten: Boolean): Mat {
         val w = (src.cols() - 1).toDouble()
         val h = (src.rows() - 1).toDouble()
         val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
         var ow = max(dist(p[0], p[1]), dist(p[3], p[2]))
         var oh = max(dist(p[0], p[3]), dist(p[1], p[2]))
-        if (a4) {
-            // Paper is A4: keep the long side, set the short side to exactly long / sqrt(2).
-            if (oh >= ow) ow = oh / A4_RATIO else oh = ow / A4_RATIO
+        if (paperRatio != null) {
+            // Known paper size: keep the long side and the sheet's orientation,
+            // set the short side to exactly long / ratio.
+            if (oh >= ow) ow = oh / paperRatio else oh = ow / paperRatio
         }
         val s = min(1.0, maxSide / max(ow, oh))
         ow *= s; oh *= s

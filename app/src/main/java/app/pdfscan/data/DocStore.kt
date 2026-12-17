@@ -111,7 +111,7 @@ class DocStore(private val ctx: Context) {
     /** Queue a captured/imported image; it is processed in the background in order. */
     fun enqueuePage(
         docId: String, file: File, filter: Filter, detect: Boolean,
-        corners: List<Float>? = null, paper: Paper = Paper.A4,
+        corners: List<Float>? = null, paper: Paper = Paper.AUTO,
     ) {
         pending.update { it + 1 }
         scope.launch(proc) {
@@ -127,7 +127,7 @@ class DocStore(private val ctx: Context) {
 
     private suspend fun addPage(
         docId: String, src: File, filter: Filter, detect: Boolean,
-        preset: List<Float>? = null, paper: Paper = Paper.A4,
+        preset: List<Float>? = null, paper: Paper = Paper.AUTO,
     ): Page =
         withContext(proc) {
             ensureDoc(docId)
@@ -138,7 +138,8 @@ class DocStore(private val ctx: Context) {
             }
             Scanner.normalizeOriginal(o.path)
             val corners = preset ?: if (detect) Scanner.detectFile(o.path) else null
-            var page = Page(id, corners, 0, filter, 0, paper)
+            val resolved = if (paper == Paper.AUTO) Scanner.classifyPaper(o.path, corners) else paper
+            var page = Page(id, corners, 0, filter, 0, resolved)
             // Scanned paper is turned upright automatically (landscape sheets, upside-down shots).
             val rotation = Scanner.render(o.path, page, processed(docId, page).path, autoRotate = corners != null)
             page = page.copy(rotation = rotation)
@@ -194,12 +195,12 @@ class DocStore(private val ctx: Context) {
 
     // ------------------------------------------------------------------ import
 
-    suspend fun importImages(docId: String, uris: List<Uri>, filter: Filter) {
+    suspend fun importImages(docId: String, uris: List<Uri>, filter: Filter, paper: Paper = Paper.AUTO) {
         ensureDoc(docId)
         for (u in uris) {
             val f = File(ctx.cacheDir, "g_${System.nanoTime()}.jpg")
             val ok = withContext(Dispatchers.IO) { Images.uriToJpeg(ctx, u, f) }
-            if (ok) enqueuePage(docId, f, filter, detect = true)
+            if (ok) enqueuePage(docId, f, filter, detect = true, paper = paper)
         }
     }
 

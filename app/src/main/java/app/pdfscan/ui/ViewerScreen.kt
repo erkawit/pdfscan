@@ -123,9 +123,12 @@ fun ViewerScreen(vm: MainViewModel, docId: String, startIndex: Int) {
                         ToolButton("ครอป", { Icon(Icons.Filled.Crop, null) }) {
                             vm.push(Screen.Crop(docId, current.id))
                         }
-                        ToolButton("กระดาษ " + current.paper.label, { Icon(Icons.Filled.AspectRatio, null) }) {
-                            val np = if (current.paper == Paper.A4) Paper.FREE else Paper.A4
-                            vm.choosePaper(np)
+                        ToolButton(current.paper.label, { Icon(Icons.Filled.AspectRatio, null) }) {
+                            val np = when (current.paper) {
+                                Paper.A4 -> Paper.RECEIPT
+                                Paper.RECEIPT -> Paper.FREE
+                                else -> Paper.A4
+                            }
                             vm.updatePage(docId, current.id) { it.copy(paper = np) }
                         }
                         ToolButton(if (current.flatten) "ดัดเรียบ: เปิด" else "ดัดเรียบ: ปิด", { Icon(Icons.Filled.Straighten, null) }) {

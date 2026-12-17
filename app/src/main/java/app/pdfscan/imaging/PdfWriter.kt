@@ -4,6 +4,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import app.pdfscan.data.Paper
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -91,8 +92,10 @@ object PdfWriter {
                 val contentId = pageId + 1
                 val imageId = pageId + 2
                 val ratio = max(info.width, info.height).toDouble() / min(info.width, info.height)
-                val (pw, ph) = if (abs(ratio - 1.41421356) < 0.03) {
-                    if (info.width <= info.height) SHORT_SIDE_PT to 841.89 else 841.89 to SHORT_SIDE_PT
+                val std = Paper.entries.firstOrNull { it.ratio != null && abs(ratio - it.ratio) < 0.012 }
+                val (pw, ph) = if (std != null) {
+                    // Real paper size; landscape sheets get a landscape page.
+                    if (info.width <= info.height) std.shortPt to std.longPt else std.longPt to std.shortPt
                 } else if (info.width <= info.height) {
                     SHORT_SIDE_PT to SHORT_SIDE_PT * info.height / info.width
                 } else {

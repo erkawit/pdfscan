@@ -23,6 +23,8 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -175,13 +177,20 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     capturing = false
+                    if (!vm.reviewShots) {
+                        // Continuous mode: edges, size and orientation are found in the background.
+                        shots++
+                        vm.store.enqueuePage(docId, f, vm.defaultFilter, detect = true, paper = vm.defaultPaper)
+                        return
+                    }
                     preparing = true
                     scope.launch {
                         val r = withContext(Dispatchers.Default) {
                             Scanner.normalizeOriginal(f.path)
                             val c = Scanner.detectFile(f.path) ?: Scanner.FULL
+                            val paper = if (vm.defaultPaper == Paper.AUTO) Scanner.classifyPaper(f.path, c) else vm.defaultPaper
                             val bm = Images.load(f, 2000)?.asImageBitmap()
-                            bm?.let { Review(f, it, List(4) { i -> Offset(c[2 * i], c[2 * i + 1]) }) }
+                            bm?.let { Review(f, it, List(4) { i -> Offset(c[2 * i], c[2 * i + 1]) }, paper) }
                         }
                         preparing = false
                         if (r == null) vm.toast("อ่านภาพไม่สำเร็จ ลองถ่ายใหม่") else review = r
@@ -354,8 +363,20 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
             Spacer(Modifier.weight(1f))
             FilterChip(
                 selected = true,
-                onClick = { vm.choosePaper(if (vm.defaultPaper == Paper.A4) Paper.FREE else Paper.A4) },
-                label = { Text("กระดาษ " + vm.defaultPaper.label) },
+                onClick = {
+                    val order = listOf(Paper.AUTO, Paper.A4, Paper.RECEIPT, Paper.FREE)
+                    vm.choosePaper(order[(order.indexOf(vm.defaultPaper) + 1) % order.size])
+                },
+                label = { Text(if (vm.defaultPaper == Paper.AUTO) "ขนาด: อัตโนมัติ" else vm.defaultPaper.label) },
+                colors = FilterChipDefaults.filterChipColors(
+                    labelColor = Color.White, selectedContainerColor = primary, selectedLabelColor = Color.White
+                )
+            )
+            Spacer(Modifier.width(6.dp))
+            FilterChip(
+                selected = vm.reviewShots,
+                onClick = { vm.setReviewShots(!vm.reviewShots) },
+                label = { Text(if (vm.reviewShots) "ตรวจขอบ" else "ถ่ายรัว") },
                 colors = FilterChipDefaults.filterChipColors(
                     labelColor = Color.White, selectedContainerColor = primary, selectedLabelColor = Color.White
                 )
@@ -445,8 +466,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
         review?.let { r ->
             ReviewOverlay(
                 r,
-                paper = vm.defaultPaper,
-                onPaper = { vm.choosePaper(it) },
+                onPaper = { review = r.copy(paper = it) },
                 onChange = { review = r.copy(corners = it) },
                 onRetake = {
                     r.file.delete(); review = null
@@ -455,7 +475,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                     val c = r.corners.flatMap { listOf(it.x, it.y) }
                     vm.store.enqueuePage(
                         docId, r.file, vm.defaultFilter, detect = false,
-                        corners = if (Scanner.isFull(c)) null else c, paper = vm.defaultPaper
+                        corners = if (Scanner.isFull(c)) null else c, paper = r.paper
                     )
                     shots++
                     review = null
@@ -475,12 +495,11 @@ private fun Modifier.pointerInputTapToFocus(view: PreviewView, camera: Camera?):
 private fun Modifier.pointerInputCompat(key: Any?, onTap: (Offset) -> Unit): Modifier =
     this.then(Modifier.pointerInput(key) { detectTapGestures(onTap = onTap) })
 
-private data class Review(val file: File, val image: ImageBitmap, val corners: List<Offset>)
+private data class Review(val file: File, val image: ImageBitmap, val corners: List<Offset>, val paper: Paper)
 
 @Composable
 private fun ReviewOverlay(
     r: Review,
-    paper: Paper,
     onPaper: (Paper) -> Unit,
     onChange: (List<Offset>) -> Unit,
     onRetake: () -> Unit,
@@ -495,11 +514,18 @@ private fun ReviewOverlay(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
+        val landscape = Scanner.isLandscape(r.corners.flatMap { listOf(it.x, it.y) }, r.image.width, r.image.height)
         Text(
             "ลากมุมหรือขอบให้ตรงกับกระดาษ",
             color = Color.White,
             style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(16.dp)
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)
+        )
+        Text(
+            "ตรวจพบ: ${r.paper.label} · ${if (landscape) "แนวนอน" else "แนวตั้ง"}",
+            color = Color.White.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
         )
         Box(
             Modifier
@@ -512,20 +538,19 @@ private fun ReviewOverlay(
         Row(
             Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("ขนาดกระดาษ", color = Color.White, style = MaterialTheme.typography.bodyMedium)
-            Paper.entries.forEach { p ->
+            listOf(Paper.A4, Paper.RECEIPT, Paper.FREE).forEach { p ->
                 FilterChip(
-                    selected = paper == p,
+                    selected = r.paper == p,
                     onClick = { onPaper(p) },
                     label = { Text(p.label) },
                     colors = FilterChipDefaults.filterChipColors(labelColor = Color.White)
                 )
             }
-            Spacer(Modifier.weight(1f))
             TextButton(onClick = { onChange(Scanner.FULL.chunked(2).map { Offset(it[0], it[1]) }) }) {
                 Text("ทั้งภาพ")
             }

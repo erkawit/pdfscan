@@ -24,20 +24,17 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** All image processing: edge detection, perspective correction, border trimming and filters. */
 object Scanner {
     private const val TAG = "Scanner"
-
-    /** Smallest working size for the long side of a page while it is processed: A4 at 300 dpi. */
-    const val MAX_OUTPUT_SIDE = 3508.0
-
-    /** Largest working size (bounds memory at high DPI; the final resize goes beyond it). */
-    private const val MAX_WORK_SIDE = 5000.0
 
     /** Long side kept for originals. */
     const val MAX_ORIGINAL_SIDE = 4200
@@ -539,97 +536,251 @@ object Scanner {
             m.release(); m = o
         }
         m = limit(m, maxSide.toDouble())
-        Imgcodecs.imwrite(path, m, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
+        // Near-lossless: the original is the source of every later render.
+        writeJpeg(path, m, 100)
         m.release()
     }
 
     // ------------------------------------------------------------------ rendering
 
     /**
-     * Renders a page from its original image into a JPEG at outPath. With autoRotate the page is
-     * also turned upright by reading which way its text runs. The page is processed at up to
-     * [MAX_WORK_SIDE], then resized to its exact size at [dpi] and the DPI is written into the
-     * JPEG, so the PDF page gets the paper's real size. Returns the rotation applied.
+     * Renders a page from its original photo into a JPEG at outPath. With autoRotate the page is
+     * also turned upright by reading which way its text runs. Returns the rotation applied.
+     *
+     * The photo is resampled exactly once: perspective, bent-page flattening, edge trimming,
+     * exact paper proportions, deskew and the final size at [dpi] are combined into a single
+     * mapping from output pixels to photo pixels. A small preview is only used to measure the
+     * borders and the text. Every extra resize or rotation would soften the strokes and break
+     * thin lines (signatures, small print) into jaggies, which is what made scans look redrawn.
      */
     fun render(origPath: String, page: Page, outPath: String, autoRotate: Boolean = false, dpi: Int = OutputSettings.dpi): Int {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
-        val work = (dpi / 72.0 * Paper.A4.longPt).coerceIn(MAX_OUTPUT_SIDE, MAX_WORK_SIDE)
-        var m = if (crop) warp(src, page.corners!!, work, page.paper.ratio, page.flatten) else limit(src, work)
-        if (crop) {
-            m = trimEdges(m)
-            page.paper.ratio?.let { m = fitRatio(m, it) }
-        }
+        val ratio = if (crop) page.paper.ratio else null
+        val g = geometry(src, if (crop) page.corners else null, ratio, crop && page.flatten)
         var rotation = page.rotation
-        if ((crop && page.flatten) || autoRotate) {
-            val layout = try {
-                TextLayout.of(m)
-            } catch (t: Throwable) {
-                Log.e(TAG, "text layout failed", t); null
+        var out = try {
+            // Page space is measured in "edge" coordinates: pixel i covers [i, i + 1).
+            val pa = min(1.0, ANALYSIS_SIDE / max(g.dw, g.dh))
+            val aw = max(16, (g.dw * pa).roundToInt())
+            val ah = max(16, (g.dh * pa).roundToInt())
+            val preview = sample(src, g, edgesToIndex(scale(g.dw / aw, g.dh / ah)), aw, ah, final = false)
+
+            // Leftover background at the borders, then the exact paper shape.
+            var tx = 0.0
+            var ty = 0.0
+            var tw = g.dw
+            var th = g.dh
+            var view = preview
+            if (crop) trimRect(preview)?.let { r ->
+                tx = r.x * g.dw / aw; ty = r.y * g.dh / ah
+                tw = r.width * g.dw / aw; th = r.height * g.dh / ah
+                view = Mat(preview, r)
             }
-            if (layout != null) {
-                if (crop && page.flatten) m = deskew(m, layout.skew)
-                if (autoRotate) rotation = layout.upright
+            var fw = tw
+            var fh = th
+            if (ratio != null) {
+                if (th >= tw) fw = th / ratio else fh = tw / ratio
             }
+            val needLayout = (crop && page.flatten) || autoRotate
+            var skew = 0.0
+            if (needLayout) {
+                val fitted = Mat()
+                Imgproc.resize(
+                    view, fitted, Size(max(16.0, (fw * pa).roundToInt().toDouble()), max(16.0, (fh * pa).roundToInt().toDouble())),
+                    0.0, 0.0, Imgproc.INTER_AREA
+                )
+                val layout = try {
+                    TextLayout.of(fitted)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "text layout failed", t); null
+                }
+                fitted.release()
+                if (layout != null) {
+                    if (crop && page.flatten) skew = layout.skew
+                    if (autoRotate) rotation = layout.upright
+                }
+            }
+            if (view !== preview) view.release()
+            preview.release()
+
+            // Output pixels -> fitted page -> (undo deskew) -> trimmed page -> page space.
+            val (w, h) = targetSize(fw.roundToInt(), fh.roundToInt(), page.paper, dpi)
+            var m = scale(fw / w, fh / h)
+            if (abs(skew) >= 0.3) m = mul(inv3(deskewMatrix(fw, fh, skew)), m)
+            m = mul(translate(tx, ty), mul(scale(tw / fw, th / fh), m))
+            sample(src, g, edgesToIndex(m), w, h, final = true)
+        } finally {
+            g.release()
+            src.release()
         }
-        m = rotate(m, rotation)
-        var out = when (page.filter) {
-            Filter.ORIGINAL -> m
-            Filter.COLOR -> color(m)
-            Filter.GRAY -> gray(m)
-            Filter.BW -> bw(m)
+        out = rotate(out, rotation)
+        out = when (page.filter) {
+            Filter.ORIGINAL -> out
+            Filter.COLOR -> color(out)
+            Filter.GRAY -> gray(out)
+            Filter.BW -> bw(out)
         }
-        out = resizeTo(out, targetSize(out.cols(), out.rows(), page.paper, dpi), page.filter == Filter.BW)
-        val q = if (page.filter == Filter.BW) 85 else 90
-        Imgcodecs.imwrite(outPath, out, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, q))
+        writeJpeg(outPath, out, if (page.filter == Filter.BW) 90 else 95)
         out.release()
         PdfWriter.setJpegDpi(File(outPath), dpi)
         return rotation
     }
 
+    /** Side of the preview used to measure borders and text (not part of the output). */
+    private const val ANALYSIS_SIDE = 2000.0
+
+    /** Writes a high-quality JPEG; colour images keep full-resolution colour (4:4:4). */
+    fun writeJpeg(path: String, m: Mat, quality: Int) {
+        val p = if (m.channels() >= 3) {
+            MatOfInt(
+                Imgcodecs.IMWRITE_JPEG_QUALITY, quality,
+                Imgcodecs.IMWRITE_JPEG_SAMPLING_FACTOR, Imgcodecs.IMWRITE_JPEG_SAMPLING_FACTOR_444
+            )
+        } else MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, quality)
+        Imgcodecs.imwrite(path, m, p)
+        p.release()
+    }
+
+    /** Where each point of the flat page ("page space", dw x dh pixels) is in the photo. */
+    private class Geometry(val dw: Double, val dh: Double, val toSrc: DoubleArray, val gridX: Mat?, val gridY: Mat?) {
+        fun release() {
+            gridX?.release(); gridY?.release()
+        }
+    }
+
+    private fun geometry(src: Mat, c: List<Float>?, paperRatio: Double?, flatten: Boolean): Geometry {
+        if (c == null) {
+            return Geometry(src.cols().toDouble(), src.rows().toDouble(), translate(0.0, 0.0), null, null)
+        }
+        val w = (src.cols() - 1).toDouble()
+        val h = (src.rows() - 1).toDouble()
+        val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
+        var ow = max(dist(p[0], p[1]), dist(p[3], p[2]))
+        var oh = max(dist(p[0], p[3]), dist(p[1], p[2]))
+        if (paperRatio != null) {
+            // Known paper size: keep the long side and the sheet's orientation,
+            // set the short side to exactly long / ratio.
+            if (oh >= ow) ow = oh / paperRatio else oh = ow / paperRatio
+        }
+        val dw = max(16.0, ow.roundToInt().toDouble())
+        val dh = max(16.0, oh.roundToInt().toDouble())
+        val srcM = MatOfPoint2f(p[0], p[1], p[2], p[3])
+        val dstM = MatOfPoint2f(Point(0.0, 0.0), Point(dw - 1, 0.0), Point(dw - 1, dh - 1), Point(0.0, dh - 1))
+        val t = Imgproc.getPerspectiveTransform(srcM, dstM)
+        srcM.release(); dstM.release()
+        val grid = if (flatten) try {
+            flattenGrid(src, p, t, dw.toInt(), dh.toInt())
+        } catch (e: Throwable) {
+            Log.e(TAG, "flatten failed", e); null
+        } else null
+        val inv = t.inv()
+        val hs = DoubleArray(9).also { inv.get(0, 0, it) }
+        t.release(); inv.release()
+        return Geometry(dw, dh, hs, grid?.first, grid?.second)
+    }
+
     /**
-     * Turns the page by a small angle (degrees, as measured by [TextLayout]) so its text lines
-     * run exactly straight, zooming in just enough that no corner is left empty.
+     * Draws a w x h image straight from the photo; [toPage] (3x3, pixel indices) maps each output
+     * pixel into page space. For the final image the photo is low-passed first when the output
+     * is smaller than the photo, so sampling cannot alias fine strokes.
      */
-    private fun deskew(m: Mat, angle: Double): Mat {
-        if (abs(angle) < 0.3) return m
-        val w = m.cols().toDouble()
-        val h = m.rows().toDouble()
-        val r = Math.toRadians(abs(angle))
-        val c = kotlin.math.cos(r)
-        val sn = kotlin.math.sin(r)
-        val zoom = max((w * c + h * sn) / w, (w * sn + h * c) / h)
-        val t = Imgproc.getRotationMatrix2D(Point(w / 2, h / 2), angle, zoom)
-        val out = Mat()
-        Imgproc.warpAffine(m, out, t, m.size(), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-        t.release(); m.release()
+    private fun sample(src: Mat, g: Geometry, toPage: DoubleArray, w: Int, h: Int, final: Boolean): Mat {
+        val toSrc = mul(g.toSrc, toPage)
+        val interp = if (final) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR
+        var from = src
+        if (final) {
+            val k = srcPixelsPerOutput(toSrc, w, h)
+            if (k > 1.2) {
+                from = Mat()
+                Imgproc.GaussianBlur(src, from, Size(0.0, 0.0), 0.5 * sqrt(k * k - 1))
+            }
+        }
+        val out = Mat(h, w, src.type())
+        if (g.gridX == null || g.gridY == null) {
+            val hm = toMat(toSrc)
+            Imgproc.warpPerspective(from, out, hm, Size(w.toDouble(), h.toDouble()), interp or Imgproc.WARP_INVERSE_MAP, Core.BORDER_REPLICATE)
+            hm.release()
+        } else {
+            // Bent page: the photo position of every output pixel comes from the smooth grid.
+            val gw = g.gridX.cols()
+            val gh = g.gridX.rows()
+            val toGrid = mul(scale((gw - 1) / (g.dw - 1), (gh - 1) / (g.dh - 1)), toPage)
+            val fx = Mat()
+            val fy = Mat()
+            var y0 = 0
+            while (y0 < h) {
+                val bh = min(256, h - y0)
+                val a = mul(toGrid, translate(0.0, y0.toDouble()))
+                val am = Mat(2, 3, CvType.CV_64F).apply { put(0, 0, *a.copyOfRange(0, 6)) }
+                val sz = Size(w.toDouble(), bh.toDouble())
+                Imgproc.warpAffine(g.gridX, fx, am, sz, Imgproc.INTER_CUBIC or Imgproc.WARP_INVERSE_MAP, Core.BORDER_REPLICATE)
+                Imgproc.warpAffine(g.gridY, fy, am, sz, Imgproc.INTER_CUBIC or Imgproc.WARP_INVERSE_MAP, Core.BORDER_REPLICATE)
+                am.release()
+                val band = out.submat(y0, y0 + bh, 0, w)
+                Imgproc.remap(from, band, fx, fy, interp, Core.BORDER_REPLICATE)
+                band.release()
+                y0 += bh
+            }
+            fx.release(); fy.release()
+        }
+        if (from !== src) from.release()
         return out
     }
 
-    /** Restores exact paper proportions (keeping orientation) after edge trimming. */
-    private fun fitRatio(m: Mat, ratio: Double): Mat {
-        val w = m.cols()
-        val h = m.rows()
-        val (nw, nh) = if (h >= w) (h / ratio).roundToInt() to h else w to (w / ratio).roundToInt()
-        if (nw == w && nh == h) return m
-        val o = Mat()
-        Imgproc.resize(m, o, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        m.release()
-        return o
+    /** How many photo pixels one output pixel spans (at the centre of the output). */
+    private fun srcPixelsPerOutput(hm: DoubleArray, w: Int, h: Int): Double {
+        fun at(x: Double, y: Double): Point {
+            val d = hm[6] * x + hm[7] * y + hm[8]
+            return Point((hm[0] * x + hm[1] * y + hm[2]) / d, (hm[3] * x + hm[4] * y + hm[5]) / d)
+        }
+        val cx = w / 2.0
+        val cy = h / 2.0
+        val o = at(cx, cy)
+        val a = at(cx + 1, cy)
+        val b = at(cx, cy + 1)
+        val area = abs((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x))
+        return sqrt(area)
     }
 
-    /** Resizes to an exact pixel size; black-and-white pages are re-thresholded so they stay crisp. */
-    private fun resizeTo(m: Mat, size: Pair<Int, Int>, binary: Boolean): Mat {
-        val (w, h) = size
-        if (w == m.cols() && h == m.rows()) return m
-        val up = w.toLong() * h > m.cols().toLong() * m.rows()
-        val o = Mat()
-        Imgproc.resize(m, o, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, if (up) Imgproc.INTER_CUBIC else Imgproc.INTER_AREA)
-        m.release()
-        if (binary && up) Imgproc.threshold(o, o, 127.0, 255.0, Imgproc.THRESH_BINARY)
-        return o
+    /** Forward deskew (as OpenCV's rotation matrix): turn by angle degrees about the centre, zooming so no corner is empty. */
+    private fun deskewMatrix(w: Double, h: Double, angle: Double): DoubleArray {
+        val r = Math.toRadians(abs(angle))
+        val zoom = max((w * cos(r) + h * sin(r)) / w, (w * sin(r) + h * cos(r)) / h)
+        val a = zoom * cos(Math.toRadians(angle))
+        val b = zoom * sin(Math.toRadians(angle))
+        val cx = w / 2
+        val cy = h / 2
+        return doubleArrayOf(a, b, (1 - a) * cx - b * cy, -b, a, b * cx + (1 - a) * cy, 0.0, 0.0, 1.0)
     }
+
+    // 3x3 matrices as row-major DoubleArray(9).
+    private fun scale(sx: Double, sy: Double) = doubleArrayOf(sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 1.0)
+    private fun translate(tx: Double, ty: Double) = doubleArrayOf(1.0, 0.0, tx, 0.0, 1.0, ty, 0.0, 0.0, 1.0)
+
+    private fun mul(a: DoubleArray, b: DoubleArray) = DoubleArray(9) { i ->
+        val r = i / 3
+        val c = i % 3
+        a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c]
+    }
+
+    private fun inv3(m: DoubleArray): DoubleArray {
+        val (a, b, c) = Triple(m[0], m[1], m[2])
+        val (d, e, f) = Triple(m[3], m[4], m[5])
+        val (g, h, i) = Triple(m[6], m[7], m[8])
+        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        return doubleArrayOf(
+            (e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+            (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+            (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det,
+        )
+    }
+
+    /** Turns a mapping between edge coordinates into one between pixel indices (pixel centres). */
+    private fun edgesToIndex(m: DoubleArray) = mul(translate(-0.5, -0.5), mul(m, translate(0.5, 0.5)))
+
+    private fun toMat(m: DoubleArray) = Mat(3, 3, CvType.CV_64F).apply { put(0, 0, *m) }
 
     private fun limit(m: Mat, maxSide: Double): Mat {
         val l = max(m.cols(), m.rows())
@@ -703,41 +854,6 @@ object Scanner {
         }
     }
 
-    private fun warp(src: Mat, c: List<Float>, maxSide: Double, paperRatio: Double?, flatten: Boolean): Mat {
-        val w = (src.cols() - 1).toDouble()
-        val h = (src.rows() - 1).toDouble()
-        val p = List(4) { Point(c[2 * it] * w, c[2 * it + 1] * h) }
-        var ow = max(dist(p[0], p[1]), dist(p[3], p[2]))
-        var oh = max(dist(p[0], p[3]), dist(p[1], p[2]))
-        if (paperRatio != null) {
-            // Known paper size: keep the long side and the sheet's orientation,
-            // set the short side to exactly long / ratio.
-            if (oh >= ow) ow = oh / paperRatio else oh = ow / paperRatio
-        }
-        val s = min(1.0, maxSide / max(ow, oh))
-        ow *= s; oh *= s
-        val dw = max(16.0, ow.roundToInt().toDouble())
-        val dh = max(16.0, oh.roundToInt().toDouble())
-        val srcM = MatOfPoint2f(p[0], p[1], p[2], p[3])
-        val dstM = MatOfPoint2f(Point(0.0, 0.0), Point(dw - 1, 0.0), Point(dw - 1, dh - 1), Point(0.0, dh - 1))
-        val t = Imgproc.getPerspectiveTransform(srcM, dstM)
-        srcM.release(); dstM.release()
-        val out = Mat()
-        val flat = if (flatten) try {
-            flattenMaps(src, p, t, dw.toInt(), dh.toInt())
-        } catch (e: Throwable) {
-            Log.e(TAG, "flatten failed", e); null
-        } else null
-        if (flat != null) {
-            Imgproc.remap(src, out, flat.first, flat.second, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-            flat.first.release(); flat.second.release()
-        } else {
-            Imgproc.warpPerspective(src, out, t, Size(dw, dh), Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-        }
-        t.release(); src.release()
-        return out
-    }
-
     /**
      * Follows the real paper edge along each side (it may be curved when the sheet is bent or
      * not lying flat). Each traced edge is a smooth cubic curve, so the result can only bend
@@ -796,7 +912,7 @@ object Scanner {
      * Builds remap tables that flatten a bent page: perspective is removed with the homography,
      * and the remaining curvature of the 4 traced edges is straightened with a Coons patch.
      */
-    private fun flattenMaps(src: Mat, p: List<Point>, t: Mat, dw: Int, dh: Int): Pair<Mat, Mat>? {
+    private fun flattenGrid(src: Mat, p: List<Point>, t: Mat, dw: Int, dh: Int): Pair<Mat, Mat>? {
         val sides = traceSides(src, p)
         if (sides.all { it == null }) return null
         val devs = arrayOfNulls<Deviation>(4)
@@ -852,19 +968,16 @@ object Scanner {
         val mys = Mat(gh, gw, CvType.CV_32F)
         mxs.put(0, 0, FloatArray(sp.size) { sp[it].x.toFloat() })
         mys.put(0, 0, FloatArray(sp.size) { sp[it].y.toFloat() })
-        val mx = Mat()
-        val my = Mat()
-        Imgproc.resize(mxs, mx, Size(dw.toDouble(), dh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        Imgproc.resize(mys, my, Size(dw.toDouble(), dh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        mxs.release(); mys.release()
-        return mx to my
+        // Node (gx, gy) is page pixel (gx * (dw - 1) / (gw - 1), gy * (dh - 1) / (gh - 1)).
+        return mxs to mys
     }
 
     /**
-     * Removes dark bands (table/background) left along the page edges after cropping,
-     * so pages never get black borders. Always shaves a hair-thin margin too.
+     * Finds dark bands (table/background) left along the page edges after cropping, so pages
+     * never get black borders, and always shaves a hair-thin margin too. Returns the rectangle
+     * to keep, or null to keep it all.
      */
-    private fun trimEdges(m: Mat): Mat {
+    private fun trimRect(m: Mat): Rect? {
         val g = Mat()
         Imgproc.cvtColor(m, g, Imgproc.COLOR_BGR2GRAY)
         val f = 0.25
@@ -874,7 +987,7 @@ object Scanner {
         val sw = sg.cols()
         val sh = sg.rows()
         if (sw < 20 || sh < 20) {
-            sg.release(); return m
+            sg.release(); return null
         }
         val center = sg.submat(sh / 4, sh * 3 / 4, sw / 4, sw * 3 / 4)
         val paper = Core.mean(center).`val`[0]
@@ -912,10 +1025,8 @@ object Scanner {
         val right = full(cut(cols, true))
         val nw = W - left - right
         val nh = H - top - bottom
-        if (nw < W * 0.8 || nh < H * 0.8) return m
-        val out = Mat(m, Rect(left, top, nw, nh)).clone()
-        m.release()
-        return out
+        if (nw < W * 0.8 || nh < H * 0.8) return null
+        return Rect(left, top, nw, nh)
     }
 
     private fun rotate(m: Mat, deg: Int): Mat {
@@ -956,12 +1067,6 @@ object Scanner {
         return out
     }
 
-    private fun sharpen(m: Mat, amount: Double, sigma: Double) {
-        val b = Mat()
-        Imgproc.GaussianBlur(m, b, Size(0.0, 0.0), sigma)
-        Core.addWeighted(m, 1 + amount, b, -amount, 0.0, m)
-        b.release()
-    }
 
     private fun color(m: Mat): Mat {
         val lab = Mat()
@@ -981,7 +1086,6 @@ object Scanner {
         val out = Mat()
         Imgproc.cvtColor(lab, out, Imgproc.COLOR_Lab2BGR)
         lab.release()
-        sharpen(out, 0.5, 1.0)
         return out
     }
 
@@ -992,7 +1096,6 @@ object Scanner {
         val n = normalize(g, 250.0)
         g.release()
         n.convertTo(n, -1, 1.12, -20.0)
-        sharpen(n, 0.6, 1.0)
         return n
     }
 

@@ -155,8 +155,10 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
     val highRes = vm.dpi > 300
     val imageCapture = remember(highRes) {
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setJpegQuality(95)
+            // Full camera processing (no low-latency shortcut frame, which is noisier and
+            // smeared) and the least JPEG loss: the photo is the source of the scan.
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setJpegQuality(100)
             .setResolutionSelector(
                 ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)

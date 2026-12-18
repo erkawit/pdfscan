@@ -26,12 +26,14 @@ object Images {
         var s = 1
         while (max(o.outWidth, o.outHeight) / (s * 2) >= maxSide) s *= 2
         val bm = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = s }) ?: return null
+        // Smooth downscaling on screen: without mipmaps a full page shown small looks jagged.
+        bm.setHasMipMap(true)
         cache.put(key, bm)
         return bm
     }
 
     /** Copies any gallery image (JPEG/PNG/HEIC...) to an upright JPEG file. */
-    fun uriToJpeg(ctx: Context, uri: Uri, out: File, maxSide: Int = Scanner.MAX_ORIGINAL_SIDE): Boolean {
+    fun uriToJpeg(ctx: Context, uri: Uri, out: File, maxSide: Int = Scanner.originalSide()): Boolean {
         return try {
             val cr = ctx.contentResolver
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -53,7 +55,7 @@ object Images {
                 if (r !== bm) bm.recycle()
                 bm = r
             }
-            out.outputStream().use { bm.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            out.outputStream().use { bm.compress(Bitmap.CompressFormat.JPEG, 100, it) }
             bm.recycle()
             true
         } catch (_: Throwable) {

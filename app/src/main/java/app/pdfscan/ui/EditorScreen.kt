@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.Edit
@@ -83,6 +84,7 @@ fun EditorScreen(vm: MainViewModel, docId: String) {
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
     LaunchedEffect(d.pages) { if (dragId == null) order = d.pages }
     var renaming by remember { mutableStateOf(false) }
+    var outputSettings by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
 
@@ -95,6 +97,8 @@ fun EditorScreen(vm: MainViewModel, docId: String) {
         dragId = null
         dragOffset = Offset.Zero
     }
+
+    if (outputSettings) OutputSettingsDialog(vm) { outputSettings = false }
 
     Scaffold(
         topBar = {
@@ -109,6 +113,9 @@ fun EditorScreen(vm: MainViewModel, docId: String) {
                     )
                 },
                 actions = {
+                    IconButton(onClick = { outputSettings = true }) {
+                        Icon(Icons.Outlined.Settings, contentDescription = "ความละเอียดและชนิด PDF")
+                    }
                     IconButton(onClick = { renaming = true }) { Icon(Icons.Filled.Edit, "เปลี่ยนชื่อ") }
                     IconButton(onClick = { vm.share(docId) }, enabled = d.pages.isNotEmpty()) {
                         Icon(Icons.Filled.Share, "แชร์ PDF")

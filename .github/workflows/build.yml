@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,7 @@ jobs:
           path: out/*.apk
 
       - name: Publish to "latest" release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,3 +47,13 @@ jobs:
           gh release create latest out/PDFScan.apk out/PDFScan-32bit.apk \
             --title "PDF Scan (build ${{ github.run_number }})" \
             --notes "APK ล่าสุดจาก commit ${{ github.sha }} — ดาวน์โหลด PDFScan.apk (มือถือทั่วไป 64-bit) หรือ PDFScan-32bit.apk (เครื่องรุ่นเก่า) แล้วติดตั้งบน Android 8.0 ขึ้นไป"
+
+      - name: Publish test build to "beta" pre-release
+        if: github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete beta --yes --cleanup-tag || true
+          gh release create beta out/PDFScan.apk out/PDFScan-32bit.apk --prerelease --target ${{ github.sha }} \
+            --title "PDF Scan ทดสอบ (build ${{ github.run_number }}, ${{ github.ref_name }})" \
+            --notes "ตัวทดสอบก่อนรวมเข้า main จาก commit ${{ github.sha }}"

@@ -31,7 +31,7 @@ object Images {
     }
 
     /** Copies any gallery image (JPEG/PNG/HEIC...) to an upright JPEG file. */
-    fun uriToJpeg(ctx: Context, uri: Uri, out: File, maxSide: Int = Scanner.MAX_ORIGINAL_SIDE): Boolean {
+    fun uriToJpeg(ctx: Context, uri: Uri, out: File, maxSide: Int = Scanner.originalSide()): Boolean {
         return try {
             val cr = ctx.contentResolver
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

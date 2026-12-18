@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.Description
@@ -62,13 +63,19 @@ fun HomeScreen(vm: MainViewModel) {
         uri?.let { vm.openPdf(it) }
     }
     var renaming by remember { mutableStateOf<Doc?>(null) }
+    var outputSettings by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Doc?>(null) }
+
+    if (outputSettings) OutputSettingsDialog(vm) { outputSettings = false }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("PDF Scan", fontWeight = FontWeight.SemiBold) },
                 actions = {
+                    IconButton(onClick = { outputSettings = true }) {
+                        Icon(Icons.Outlined.Settings, contentDescription = "ความละเอียดและชนิด PDF")
+                    }
                     IconButton(onClick = { openPdf.launch(arrayOf("application/pdf")) }) {
                         Icon(Icons.Outlined.FileOpen, contentDescription = "เปิด PDF เพื่อแก้ไข")
                     }

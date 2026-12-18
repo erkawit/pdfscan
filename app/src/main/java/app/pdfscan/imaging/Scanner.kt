@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import app.pdfscan.data.Filter
 import app.pdfscan.data.Page
+import app.pdfscan.data.OutputSettings
 import app.pdfscan.data.Paper
 import org.opencv.android.OpenCVLoader
 import org.opencv.core.Core
@@ -18,6 +19,7 @@ import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -31,11 +33,36 @@ import kotlin.math.roundToInt
 object Scanner {
     private const val TAG = "Scanner"
 
-    /** Long side of rendered pages: A4 at 300 dpi. */
+    /** Smallest working size for the long side of a page while it is processed: A4 at 300 dpi. */
     const val MAX_OUTPUT_SIDE = 3508.0
+
+    /** Largest working size (bounds memory at high DPI; the final resize goes beyond it). */
+    private const val MAX_WORK_SIDE = 5000.0
 
     /** Long side kept for originals. */
     const val MAX_ORIGINAL_SIDE = 4200
+
+    /** Long side kept for originals when scanning above 300 dpi (more camera detail). */
+    const val MAX_ORIGINAL_SIDE_HIGH = 6000
+
+    /** Width of A4 in inches: short side of pages that have no standard paper size. */
+    private const val FREE_SHORT_IN = 595.28 / 72.0
+
+    fun originalSide(dpi: Int = OutputSettings.dpi) = if (dpi > 300) MAX_ORIGINAL_SIDE_HIGH else MAX_ORIGINAL_SIDE
+
+    /** Pixel size (width, height) a page of this shape gets at the given DPI. */
+    fun targetSize(w: Int, h: Int, paper: Paper, dpi: Int): Pair<Int, Int> {
+        val short = min(w, h).toDouble()
+        val long = max(w, h).toDouble()
+        val ratio = paper.ratio
+        val (ts, tl) = if (ratio != null && abs(long / short - ratio) < 0.05) {
+            (paper.shortPt / 72 * dpi).roundToInt() to (paper.longPt / 72 * dpi).roundToInt()
+        } else {
+            val ts = (FREE_SHORT_IN * dpi).roundToInt()
+            ts to (ts * long / short).roundToInt()
+        }
+        return if (w <= h) ts to tl else tl to ts
+    }
 
     @Volatile
     var ready = false
@@ -480,7 +507,7 @@ object Scanner {
     // ------------------------------------------------------------------ originals
 
     /** Makes a camera/imported JPEG upright (applies EXIF orientation) and caps its size. */
-    fun normalizeOriginal(path: String) {
+    fun normalizeOriginal(path: String, maxSide: Int = originalSide()) {
         val orientation = try {
             ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         } catch (_: Exception) {
@@ -490,7 +517,7 @@ object Scanner {
         if (src.empty()) return
         val needsRotate = orientation != ExifInterface.ORIENTATION_NORMAL &&
             orientation != ExifInterface.ORIENTATION_UNDEFINED
-        val needsResize = max(src.cols(), src.rows()) > MAX_ORIGINAL_SIDE
+        val needsResize = max(src.cols(), src.rows()) > maxSide
         if (!needsRotate && !needsResize) {
             src.release(); return
         }
@@ -511,7 +538,7 @@ object Scanner {
             }
             m.release(); m = o
         }
-        m = limit(m, MAX_ORIGINAL_SIDE.toDouble())
+        m = limit(m, maxSide.toDouble())
         Imgcodecs.imwrite(path, m, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
         m.release()
     }
@@ -520,13 +547,16 @@ object Scanner {
 
     /**
      * Renders a page from its original image into a JPEG at outPath. With autoRotate the page is
-     * also turned upright by reading which way its text runs. Returns the rotation applied.
+     * also turned upright by reading which way its text runs. The page is processed at up to
+     * [MAX_WORK_SIDE], then resized to its exact size at [dpi] and the DPI is written into the
+     * JPEG, so the PDF page gets the paper's real size. Returns the rotation applied.
      */
-    fun render(origPath: String, page: Page, outPath: String, autoRotate: Boolean = false): Int {
+    fun render(origPath: String, page: Page, outPath: String, autoRotate: Boolean = false, dpi: Int = OutputSettings.dpi): Int {
         val src = Imgcodecs.imread(origPath, Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
         require(!src.empty()) { "อ่านภาพต้นฉบับไม่ได้" }
         val crop = !isFull(page.corners)
-        var m = if (crop) warp(src, page.corners!!, MAX_OUTPUT_SIDE, page.paper.ratio, page.flatten) else limit(src, MAX_OUTPUT_SIDE)
+        val work = (dpi / 72.0 * Paper.A4.longPt).coerceIn(MAX_OUTPUT_SIDE, MAX_WORK_SIDE)
+        var m = if (crop) warp(src, page.corners!!, work, page.paper.ratio, page.flatten) else limit(src, work)
         if (crop) {
             m = trimEdges(m)
             page.paper.ratio?.let { m = fitRatio(m, it) }
@@ -544,15 +574,17 @@ object Scanner {
             }
         }
         m = rotate(m, rotation)
-        val out = when (page.filter) {
+        var out = when (page.filter) {
             Filter.ORIGINAL -> m
             Filter.COLOR -> color(m)
             Filter.GRAY -> gray(m)
             Filter.BW -> bw(m)
         }
+        out = resizeTo(out, targetSize(out.cols(), out.rows(), page.paper, dpi), page.filter == Filter.BW)
         val q = if (page.filter == Filter.BW) 85 else 90
         Imgcodecs.imwrite(outPath, out, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, q))
         out.release()
+        PdfWriter.setJpegDpi(File(outPath), dpi)
         return rotation
     }
 
@@ -584,6 +616,18 @@ object Scanner {
         val o = Mat()
         Imgproc.resize(m, o, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
         m.release()
+        return o
+    }
+
+    /** Resizes to an exact pixel size; black-and-white pages are re-thresholded so they stay crisp. */
+    private fun resizeTo(m: Mat, size: Pair<Int, Int>, binary: Boolean): Mat {
+        val (w, h) = size
+        if (w == m.cols() && h == m.rows()) return m
+        val up = w.toLong() * h > m.cols().toLong() * m.rows()
+        val o = Mat()
+        Imgproc.resize(m, o, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, if (up) Imgproc.INTER_CUBIC else Imgproc.INTER_AREA)
+        m.release()
+        if (binary && up) Imgproc.threshold(o, o, 127.0, 255.0, Imgproc.THRESH_BINARY)
         return o
     }
 

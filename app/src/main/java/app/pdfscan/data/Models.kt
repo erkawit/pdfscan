@@ -106,3 +106,28 @@ data class Doc(
         }
     }
 }
+
+/**
+ * PDF flavour written on export. PDF/A (ISO 19005) is the archival standard that document
+ * checkers ask for: it embeds an sRGB colour profile, XMP metadata and a file ID.
+ */
+enum class PdfType(val label: String, val detail: String) {
+    PDFA_2B("PDF/A-2b", "มาตรฐาน ISO 19005-2 (แนะนำ) ใช้กับระบบราชการ/ยื่นเอกสารออนไลน์ส่วนใหญ่"),
+    PDFA_1B("PDF/A-1b", "มาตรฐาน ISO 19005-1 สำหรับระบบเก่าที่รับเฉพาะ PDF/A-1"),
+    PDF_17("PDF 1.7 ปกติ", "PDF ทั่วไป (ISO 32000-1) ไม่มีข้อมูลมาตรฐาน PDF/A");
+
+    val pdfA get() = this != PDF_17
+
+    companion object {
+        fun parse(s: String?): PdfType = entries.firstOrNull { it.name == s } ?: PDFA_2B
+    }
+}
+
+/** Output resolution of scanned pages, in dots per inch of the real paper size. */
+object Dpi {
+    val PRESETS = listOf(100, 150, 200, 300, 400, 600)
+    const val DEFAULT = 300
+    const val MIN = 72
+    const val MAX = 1200
+    fun clamp(v: Int) = v.coerceIn(MIN, MAX)
+}

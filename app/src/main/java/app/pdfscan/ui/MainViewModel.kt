@@ -11,8 +11,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.pdfscan.App
 import app.pdfscan.data.Filter
+import app.pdfscan.data.OutputSettings
 import app.pdfscan.data.Page
 import app.pdfscan.data.Paper
+import app.pdfscan.data.PdfType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -46,6 +48,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Show the edge check after every shot (off = shoot sheet after sheet without stopping). */
     var reviewShots by mutableStateOf(prefs.getBoolean("review", true))
         private set
+
+    /** Output resolution of pages (dots per inch of the real paper). */
+    var dpi by mutableStateOf(OutputSettings.dpi)
+        private set
+    var pdfType by mutableStateOf(OutputSettings.pdfType)
+        private set
+
+    fun setOutput(newDpi: Int, type: PdfType) {
+        OutputSettings.dpi = newDpi
+        OutputSettings.pdfType = type
+        dpi = OutputSettings.dpi
+        pdfType = type
+    }
 
     fun toggleReview(v: Boolean) {
         reviewShots = v; prefs.edit().putBoolean("review", v).apply()

@@ -144,13 +144,16 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
     var capturing by remember { mutableStateOf(false) }
     var flash by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
+    var outputSettings by remember { mutableStateOf(false) }
     var review by remember { mutableStateOf<Review?>(null) }
     var preparing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val lastRun = remember { longArrayOf(0L) }
     val scratch = remember { arrayOf(ByteArray(0)) }
 
-    val imageCapture = remember {
+    // Above 300 dpi the camera's full resolution is used so fine print keeps its detail.
+    val highRes = vm.dpi > 300
+    val imageCapture = remember(highRes) {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(95)
@@ -158,7 +161,8 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                 ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
-                        ResolutionStrategy(
+                        if (highRes) ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+                        else ResolutionStrategy(
                             android.util.Size(4000, 3000),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                         )
@@ -205,7 +209,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
     }
 
 
-    DisposableEffect(granted) {
+    DisposableEffect(granted, imageCapture) {
         if (!granted) return@DisposableEffect onDispose { }
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
@@ -417,7 +421,16 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                 else -> "พบขอบกระดาษแล้ว กดปุ่มถ่ายได้เลย"
             }
             Text(hint, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(12.dp))
+            Text(
+                "${vm.dpi} dpi · ${vm.pdfType.label}  ⚙",
+                color = Color.White.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { outputSettings = true }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+            Spacer(Modifier.height(6.dp))
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -463,6 +476,7 @@ fun CameraScreen(vm: MainViewModel, initialDocId: String?) {
                 }
             }
         }
+        if (outputSettings) OutputSettingsDialog(vm) { outputSettings = false }
         review?.let { r ->
             ReviewOverlay(
                 r,

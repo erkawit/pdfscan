@@ -256,16 +256,28 @@ class DocStore(private val ctx: Context) {
 
     private fun safeName(s: String) = s.replace(Regex("[\\\\/:*?\"<>|\\n\\r]"), "_").trim().ifEmpty { "scan" }
 
+    private fun renderedDpi(f: File): Int? = try {
+        val head = ByteArray(32)
+        val n = f.inputStream().use { it.read(head) }
+        PdfWriter.jpegDpi(head.copyOf(maxOf(n, 0)))
+    } catch (_: Exception) {
+        null
+    }
+
     /** Builds the PDF in cache (used for sharing). Waits for queued pages first. */
     suspend fun buildPdf(docId: String): File = withContext(proc) {
         val d = get(docId) ?: error("ไม่พบเอกสาร")
         require(d.pages.isNotEmpty()) { "ยังไม่มีหน้าเอกสาร" }
+        val dpi = OutputSettings.dpi
         val files = d.pages.map { p ->
-            processed(docId, p).also { if (!it.exists()) Scanner.render(original(docId, p.id).path, p, it.path) }
+            processed(docId, p).also {
+                // Pages rendered at another resolution (setting changed since) are rendered again.
+                if (!it.exists() || renderedDpi(it) != dpi) Scanner.render(original(docId, p.id).path, p, it.path, dpi = dpi)
+            }
         }
         val dir = File(ctx.cacheDir, "share").apply { deleteRecursively(); mkdirs() }
         val out = File(dir, safeName(d.title) + ".pdf")
-        PdfWriter.write(out, files, d.pages.map { it.paper }, d.title, "pdfscan:${d.id}")
+        PdfWriter.write(out, files, d.pages.map { it.paper }, d.title, "pdfscan:${d.id}", OutputSettings.pdfType)
         out
     }
 
